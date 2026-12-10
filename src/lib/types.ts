@@ -1,8 +1,20 @@
+import type { PermissionKey } from "./permissions";
+
 export type Role = "admin" | "staff";
 export type UserStatus = "active" | "revoked";
 export type ScopeType = "personal" | "room" | "dm";
 export type ItemType = "text" | "image" | "video" | "pdf" | "file";
 export type InviteKind = "join_user" | "link_device";
+
+export interface CustomRole {
+  id: string;
+  name: string;
+  description: string;
+  baseRole: Role;
+  permissions: PermissionKey[];
+  isSystem: boolean;
+  createdAt: string;
+}
 
 export interface Workspace {
   id: string;
@@ -14,6 +26,9 @@ export interface User {
   id: string;
   name: string;
   role: Role;
+  customRoleId: string | null;
+  roleName: string;
+  permissions: PermissionKey[];
   title: string;
   status: UserStatus;
   createdAt: string;
@@ -46,6 +61,7 @@ export interface Invite {
   kind: InviteKind;
   label: string;
   role: Role;
+  customRoleId: string | null;
   targetUserId: string | null;
   roomIds: string[];
   maxUses: number | null;
@@ -98,7 +114,7 @@ export interface BootstrapPayload {
   device: Device | null;
   myDevices: Device[];
   rooms: Room[];
-  staff: Array<Pick<User, "id" | "name" | "title" | "role" | "status">>;
+  staff: Array<Pick<User, "id" | "name" | "title" | "role" | "roleName" | "status">>;
 }
 
 export type RealtimeEvent =

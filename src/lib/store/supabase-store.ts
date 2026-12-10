@@ -1,6 +1,9 @@
 import crypto from "node:crypto";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
+import type { PermissionKey } from "@/lib/permissions";
+import { ALL_PERMISSION_KEYS, normalizePermissions } from "@/lib/permissions";
 import type {
+  CustomRole,
   Device,
   Invite,
   Item,
@@ -13,6 +16,12 @@ import type {
   User,
   Workspace,
 } from "@/lib/types";
+import {
+  STARTER_CUSTOM_ROLES,
+  SYSTEM_ADMIN_ROLE_ID,
+  getBuiltinRoles,
+  resolveUserRoleMeta,
+} from "./roles-helper";
 import { generateSecureCode, generateShortCode, sha256 } from "@/lib/crypto";
 import {
   sanitizeFileName,
@@ -45,11 +54,52 @@ export class SupabaseStore implements DataStore {
     this.bucket = bucket;
   }
 
-  private mapUser(row: Record<string, unknown>): User {
+  private mapCustomRole(row: Record<string, unknown>): CustomRole {
+    const baseRole = (row.base_role as Role) || "staff";
     return {
       id: String(row.id),
       name: String(row.name),
-      role: row.role as Role,
+      description: String(row.description || ""),
+      baseRole,
+      permissions:
+        baseRole === "admin" ? [...ALL_PERMISSION_KEYS] : normalizePermissions(row.permissions),
+      isSystem: Boolean(row.is_system),
+      createdAt: String(row.created_at),
+    };
+  }
+
+  private async getRolesSafe(): Promise<CustomRole[]> {
+    const builtins = getBuiltinRoles();
+    try {
+      const { data, error } = await this.client
+        .from("custom_roles")
+        .select("*")
+        .order("is_system", { ascending: false })
+        .order("created_at", { ascending: true });
+      if (error) return builtins;
+      const rows = (data || []).map((r) => this.mapCustomRole(r as Record<string, unknown>));
+      const existingIds = new Set(rows.map((r) => r.id));
+      const merged = [...rows];
+      for (const b of builtins) {
+        if (!existingIds.has(b.id)) merged.unshift(b);
+      }
+      return merged;
+    } catch {
+      return builtins;
+    }
+  }
+
+  private mapUser(row: Record<string, unknown>, roles: CustomRole[]): User {
+    const role = row.role as Role;
+    const customRoleId = row.custom_role_id ? String(row.custom_role_id) : null;
+    const meta = resolveUserRoleMeta(role, customRoleId, roles);
+    return {
+      id: String(row.id),
+      name: String(row.name),
+      role,
+      customRoleId,
+      roleName: meta.roleName,
+      permissions: meta.permissions,
       title: String(row.title || "Office Staff"),
       status: row.status as User["status"],
       createdAt: String(row.created_at),
@@ -90,6 +140,7 @@ export class SupabaseStore implements DataStore {
       kind: row.kind as Invite["kind"],
       label: String(row.label),
       role: row.role as Role,
+      customRoleId: row.custom_role_id ? String(row.custom_role_id) : null,
       targetUserId: row.target_user_id ? String(row.target_user_id) : null,
       roomIds,
       maxUses: row.max_uses === null || row.max_uses === undefined ? null : Number(row.max_uses),
@@ -145,10 +196,41 @@ export class SupabaseStore implements DataStore {
     });
     if (wsErr) throw wsErr;
 
+    for (const b of getBuiltinRoles(now)) {
+      await this.client
+        .from("custom_roles")
+        .upsert({
+          id: b.id,
+          name: b.name,
+          description: b.description,
+          base_role: b.baseRole,
+          permissions: b.permissions,
+          is_system: true,
+          created_at: b.createdAt,
+        })
+        .throwOnError()
+        .then(undefined, () => {});
+    }
+    for (const s of STARTER_CUSTOM_ROLES) {
+      await this.client
+        .from("custom_roles")
+        .upsert({
+          id: s.id,
+          name: s.name,
+          description: s.description,
+          base_role: s.baseRole,
+          permissions: s.permissions,
+          is_system: false,
+          created_at: now,
+        })
+        .then(undefined, () => {});
+    }
+
     const { error: userErr } = await this.client.from("users").insert({
       id: userId,
       name: params.adminName.trim(),
       role: "admin",
+      custom_role_id: SYSTEM_ADMIN_ROLE_ID,
       title: params.adminTitle.trim() || "School Admin",
       status: "active",
       created_at: now,
@@ -201,6 +283,9 @@ export class SupabaseStore implements DataStore {
         id: userId,
         name: params.adminName.trim(),
         role: "admin",
+        customRoleId: SYSTEM_ADMIN_ROLE_ID,
+        roleName: "School Admin",
+        permissions: [...ALL_PERMISSION_KEYS],
         title: params.adminTitle.trim() || "School Admin",
         status: "active",
         createdAt: now,
@@ -239,12 +324,12 @@ export class SupabaseStore implements DataStore {
       return { revoked: true };
     }
 
-    const workspace = await this.getWorkspace();
+    const [workspace, roles] = await Promise.all([this.getWorkspace(), this.getRolesSafe()]);
     if (!workspace) return null;
 
     return {
       workspace,
-      user: this.mapUser(userRow),
+      user: this.mapUser(userRow, roles),
       device: this.mapDevice(devRow as Record<string, unknown>),
     };
   }
@@ -290,26 +375,33 @@ export class SupabaseStore implements DataStore {
   }
 
   async getUserById(userId: string): Promise<User | null> {
-    const { data } = await this.client.from("users").select("*").eq("id", userId).maybeSingle();
-    return data ? this.mapUser(data as Record<string, unknown>) : null;
+    const [{ data }, roles] = await Promise.all([
+      this.client.from("users").select("*").eq("id", userId).maybeSingle(),
+      this.getRolesSafe(),
+    ]);
+    return data ? this.mapUser(data as Record<string, unknown>, roles) : null;
   }
 
   async listActiveStaff(): Promise<User[]> {
-    const { data, error } = await this.client
-      .from("users")
-      .select("*")
-      .eq("status", "active")
-      .is("revoked_at", null)
-      .order("name", { ascending: true });
+    const [{ data, error }, roles] = await Promise.all([
+      this.client
+        .from("users")
+        .select("*")
+        .eq("status", "active")
+        .is("revoked_at", null)
+        .order("name", { ascending: true }),
+      this.getRolesSafe(),
+    ]);
     if (error) throw error;
-    return (data || []).map((r) => this.mapUser(r as Record<string, unknown>));
+    return (data || []).map((r) => this.mapUser(r as Record<string, unknown>, roles));
   }
 
   async listAllStaffWithDevices(): Promise<StaffWithDevices[]> {
-    const [usersRes, devicesRes, membersRes] = await Promise.all([
+    const [usersRes, devicesRes, membersRes, roles] = await Promise.all([
       this.client.from("users").select("*").order("created_at", { ascending: true }),
       this.client.from("devices").select("*").order("created_at", { ascending: false }),
       this.client.from("room_members").select("room_id, user_id"),
+      this.getRolesSafe(),
     ]);
     if (usersRes.error) throw usersRes.error;
     if (devicesRes.error) throw devicesRes.error;
@@ -322,7 +414,7 @@ export class SupabaseStore implements DataStore {
     return users.map((u) => {
       const uid = String(u.id);
       return {
-        ...this.mapUser(u as Record<string, unknown>),
+        ...this.mapUser(u as Record<string, unknown>, roles),
         devices: devices
           .filter((d) => String(d.user_id) === uid)
           .map((d) => this.mapDevice(d as Record<string, unknown>)),
@@ -350,6 +442,167 @@ export class SupabaseStore implements DataStore {
       .is("revoked_at", null);
 
     return (activeDevices || []).map((d) => String(d.id));
+  }
+
+  async setUserRole(
+    userId: string,
+    params: { role: Role; customRoleId: string | null }
+  ): Promise<User | null> {
+    let effectiveRole: Role = params.role;
+    if (params.customRoleId) {
+      const { data: roleRow } = await this.client
+        .from("custom_roles")
+        .select("base_role")
+        .eq("id", params.customRoleId)
+        .maybeSingle();
+      if (roleRow) {
+        effectiveRole = (roleRow.base_role as Role) || params.role;
+      }
+    }
+    const { data, error } = await this.client
+      .from("users")
+      .update({ role: effectiveRole, custom_role_id: params.customRoleId })
+      .eq("id", userId)
+      .select("*")
+      .maybeSingle();
+    if (error) throw error;
+    if (!data) return null;
+    const roles = await this.getRolesSafe();
+    return this.mapUser(data as Record<string, unknown>, roles);
+  }
+
+  async listRoles(): Promise<CustomRole[]> {
+    const now = new Date().toISOString();
+    for (const b of getBuiltinRoles(now)) {
+      await this.client
+        .from("custom_roles")
+        .upsert(
+          {
+            id: b.id,
+            name: b.name,
+            description: b.description,
+            base_role: b.baseRole,
+            permissions: b.permissions,
+            is_system: true,
+            created_at: b.createdAt,
+          },
+          { onConflict: "id", ignoreDuplicates: true }
+        )
+        .then(undefined, () => {});
+    }
+    return this.getRolesSafe();
+  }
+
+  async createRole(params: {
+    name: string;
+    description: string;
+    baseRole: Role;
+    permissions: PermissionKey[];
+  }): Promise<CustomRole> {
+    const id = `role_${crypto.randomUUID().slice(0, 8)}`;
+    const now = new Date().toISOString();
+    const cleanPerms =
+      params.baseRole === "admin" ? [...ALL_PERMISSION_KEYS] : normalizePermissions(params.permissions);
+    const { error } = await this.client.from("custom_roles").insert({
+      id,
+      name: params.name.trim(),
+      description: params.description.trim(),
+      base_role: params.baseRole,
+      permissions: cleanPerms,
+      is_system: false,
+      created_at: now,
+    });
+    if (error) throw error;
+    return {
+      id,
+      name: params.name.trim(),
+      description: params.description.trim(),
+      baseRole: params.baseRole,
+      permissions: cleanPerms,
+      isSystem: false,
+      createdAt: now,
+    };
+  }
+
+  async updateRole(
+    roleId: string,
+    params: {
+      name?: string;
+      description?: string;
+      baseRole?: Role;
+      permissions?: PermissionKey[];
+    }
+  ): Promise<CustomRole | null> {
+    const { data: row } = await this.client
+      .from("custom_roles")
+      .select("*")
+      .eq("id", roleId)
+      .maybeSingle();
+    if (!row) return null;
+    const current = this.mapCustomRole(row as Record<string, unknown>);
+    if (current.id === SYSTEM_ADMIN_ROLE_ID) return current;
+
+    const nextName = current.isSystem ? current.name : params.name?.trim() || current.name;
+    const nextDesc =
+      params.description !== undefined ? params.description.trim() : current.description;
+    const nextBaseRole = current.isSystem ? current.baseRole : params.baseRole || current.baseRole;
+    const nextPerms =
+      nextBaseRole === "admin"
+        ? [...ALL_PERMISSION_KEYS]
+        : params.permissions !== undefined
+        ? normalizePermissions(params.permissions)
+        : current.permissions;
+
+    const { error } = await this.client
+      .from("custom_roles")
+      .update({
+        name: nextName,
+        description: nextDesc,
+        base_role: nextBaseRole,
+        permissions: nextPerms,
+      })
+      .eq("id", roleId);
+    if (error) throw error;
+
+    if (!current.isSystem && params.baseRole && params.baseRole !== current.baseRole) {
+      await this.client
+        .from("users")
+        .update({ role: nextBaseRole })
+        .eq("custom_role_id", roleId);
+    }
+
+    return {
+      ...current,
+      name: nextName,
+      description: nextDesc,
+      baseRole: nextBaseRole,
+      permissions: nextPerms,
+    };
+  }
+
+  async deleteRole(roleId: string): Promise<boolean> {
+    const { data: row } = await this.client
+      .from("custom_roles")
+      .select("is_system")
+      .eq("id", roleId)
+      .maybeSingle();
+    if (!row || row.is_system) return false;
+
+    await this.client
+      .from("users")
+      .update({ role: "staff", custom_role_id: null })
+      .eq("custom_role_id", roleId);
+    await this.client
+      .from("invites")
+      .update({ role: "staff", custom_role_id: null })
+      .eq("custom_role_id", roleId);
+    const { data } = await this.client
+      .from("custom_roles")
+      .delete()
+      .eq("id", roleId)
+      .eq("is_system", false)
+      .select("id");
+    return Boolean(data && data.length > 0);
   }
 
   async listRoomsForUser(userId: string, role: Role): Promise<Room[]> {
@@ -456,6 +709,30 @@ export class SupabaseStore implements DataStore {
     }
   }
 
+  async deleteRoom(roomId: string): Promise<boolean> {
+    const { data: room } = await this.client.from("rooms").select("id").eq("id", roomId).maybeSingle();
+    if (!room) return false;
+
+    const { data: itemFiles } = await this.client
+      .from("items")
+      .select("storage_key")
+      .eq("scope_type", "room")
+      .eq("scope_id", roomId)
+      .not("storage_key", "is", null);
+
+    await this.client.from("items").delete().eq("scope_type", "room").eq("scope_id", roomId);
+    await this.client.from("room_members").delete().eq("room_id", roomId);
+    const { data: deleted } = await this.client.from("rooms").delete().eq("id", roomId).select("id");
+
+    const keys = (itemFiles || [])
+      .map((r) => (r.storage_key ? String(r.storage_key) : ""))
+      .filter(Boolean);
+    if (keys.length > 0) {
+      await this.client.storage.from(this.bucket).remove(keys).catch(() => {});
+    }
+    return Boolean(deleted && deleted.length > 0);
+  }
+
   async canAccessScope(
     userId: string,
     role: Role,
@@ -505,6 +782,7 @@ export class SupabaseStore implements DataStore {
       kind: params.kind,
       label: params.label.trim(),
       role: params.role,
+      custom_role_id: params.customRoleId || null,
       target_user_id: params.targetUserId || null,
       room_ids: params.roomIds || [],
       max_uses: params.maxUses,
@@ -521,6 +799,7 @@ export class SupabaseStore implements DataStore {
       kind: params.kind,
       label: params.label.trim(),
       role: params.role,
+      customRoleId: params.customRoleId || null,
       targetUserId: params.targetUserId || null,
       roomIds: params.roomIds || [],
       maxUses: params.maxUses,
@@ -622,6 +901,7 @@ export class SupabaseStore implements DataStore {
         id: userId,
         name: cleanName,
         role: invite.role,
+        custom_role_id: invite.customRoleId || null,
         title: cleanTitle,
         status: "active",
         created_at: now,
@@ -635,10 +915,15 @@ export class SupabaseStore implements DataStore {
           .from("room_members")
           .upsert(roomIds.map((rid) => ({ room_id: rid, user_id: userId, added_at: now })));
       }
+      const roles = await this.getRolesSafe();
+      const roleMeta = resolveUserRoleMeta(invite.role, invite.customRoleId, roles);
       user = {
         id: userId,
         name: cleanName,
         role: invite.role,
+        customRoleId: invite.customRoleId,
+        roleName: roleMeta.roleName,
+        permissions: roleMeta.permissions,
         title: cleanTitle,
         status: "active",
         createdAt: now,

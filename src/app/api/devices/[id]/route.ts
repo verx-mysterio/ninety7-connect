@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { requireSession } from "@/lib/auth/guards";
+import { requireSession, userHasPermission } from "@/lib/auth/guards";
 import { publishRealtime } from "@/lib/realtime/bus";
 import { getStore } from "@/lib/store";
 
@@ -31,7 +31,7 @@ export async function DELETE(
   const store = getStore();
   const { user } = auth.session;
 
-  if (user.role !== "admin") {
+  if (!userHasPermission(auth.session, "manage_staff")) {
     const myDevices = await store.listMyDevices(user.id);
     if (!myDevices.some((d) => d.id === id)) {
       return NextResponse.json({ error: "Forbidden." }, { status: 403 });

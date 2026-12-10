@@ -3,7 +3,10 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import type { PermissionKey } from "@/lib/permissions";
+import { ALL_PERMISSION_KEYS, normalizePermissions } from "@/lib/permissions";
 import type {
+  CustomRole,
   Device,
   Invite,
   Item,
@@ -16,6 +19,12 @@ import type {
   User,
   Workspace,
 } from "@/lib/types";
+import {
+  STARTER_CUSTOM_ROLES,
+  SYSTEM_ADMIN_ROLE_ID,
+  getBuiltinRoles,
+  resolveUserRoleMeta,
+} from "./roles-helper";
 import { generateSecureCode, generateShortCode, sha256 } from "@/lib/crypto";
 import {
   canonicalDmScopeId,
@@ -62,10 +71,21 @@ export class LocalStore implements DataStore {
         created_at text not null
       );
 
+      create table if not exists custom_roles (
+        id text primary key,
+        name text not null unique,
+        description text not null default '',
+        base_role text not null default 'staff' check (base_role in ('admin', 'staff')),
+        permissions text not null default '[]',
+        is_system integer not null default 0,
+        created_at text not null
+      );
+
       create table if not exists users (
         id text primary key,
         name text not null,
         role text not null check (role in ('admin', 'staff')),
+        custom_role_id text references custom_roles(id) on delete set null,
         title text not null default 'Office Staff',
         status text not null default 'active' check (status in ('active', 'revoked')),
         created_at text not null,
@@ -109,6 +129,7 @@ export class LocalStore implements DataStore {
         kind text not null check (kind in ('join_user', 'link_device')),
         label text not null,
         role text not null default 'staff' check (role in ('admin', 'staff')),
+        custom_role_id text references custom_roles(id) on delete set null,
         target_user_id text references users(id) on delete cascade,
         room_ids text not null default '[]',
         max_uses integer,
@@ -138,13 +159,67 @@ export class LocalStore implements DataStore {
 
       create index if not exists idx_items_scope_created on items(scope_type, scope_id, created_at desc);
     `);
+
+    this.ensureColumn("users", "custom_role_id", "text references custom_roles(id) on delete set null");
+    this.ensureColumn("invites", "custom_role_id", "text references custom_roles(id) on delete set null");
+    this.seedBuiltinRoles();
   }
 
-  private mapUser(row: Record<string, unknown>): User {
+  private ensureColumn(table: string, column: string, definition: string): void {
+    const cols = this.db.prepare(`pragma table_info(${table})`).all() as Array<Record<string, unknown>>;
+    if (!cols.some((c) => String(c.name) === column)) {
+      this.db.exec(`alter table ${table} add column ${column} ${definition}`);
+    }
+  }
+
+  private seedBuiltinRoles(): void {
+    const now = new Date().toISOString();
+    const stmt = this.db.prepare(
+      "insert or ignore into custom_roles (id, name, description, base_role, permissions, is_system, created_at) values (?, ?, ?, ?, ?, ?, ?)"
+    );
+    for (const r of getBuiltinRoles(now)) {
+      stmt.run(r.id, r.name, r.description, r.baseRole, JSON.stringify(r.permissions), 1, r.createdAt);
+    }
+  }
+
+  private mapCustomRole(row: Record<string, unknown>): CustomRole {
+    let perms: unknown = [];
+    try {
+      perms = JSON.parse(String(row.permissions || "[]"));
+    } catch {
+      perms = [];
+    }
+    const baseRole = (row.base_role as Role) || "staff";
     return {
       id: String(row.id),
       name: String(row.name),
-      role: row.role as Role,
+      description: String(row.description || ""),
+      baseRole,
+      permissions: baseRole === "admin" ? [...ALL_PERMISSION_KEYS] : normalizePermissions(perms),
+      isSystem: Boolean(row.is_system),
+      createdAt: String(row.created_at),
+    };
+  }
+
+  private getRolesSync(): CustomRole[] {
+    const rows = this.db
+      .prepare("select * from custom_roles order by is_system desc, created_at asc")
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapCustomRole(r));
+  }
+
+  private mapUser(row: Record<string, unknown>, roles?: CustomRole[]): User {
+    const allRoles = roles || this.getRolesSync();
+    const role = row.role as Role;
+    const customRoleId = row.custom_role_id ? String(row.custom_role_id) : null;
+    const meta = resolveUserRoleMeta(role, customRoleId, allRoles);
+    return {
+      id: String(row.id),
+      name: String(row.name),
+      role,
+      customRoleId,
+      roleName: meta.roleName,
+      permissions: meta.permissions,
       title: String(row.title),
       status: row.status as User["status"],
       createdAt: String(row.created_at),
@@ -189,6 +264,7 @@ export class LocalStore implements DataStore {
       kind: row.kind as Invite["kind"],
       label: String(row.label),
       role: row.role as Role,
+      customRoleId: row.custom_role_id ? String(row.custom_role_id) : null,
       targetUserId: row.target_user_id ? String(row.target_user_id) : null,
       roomIds,
       maxUses: row.max_uses === null || row.max_uses === undefined ? null : Number(row.max_uses),
@@ -264,9 +340,23 @@ export class LocalStore implements DataStore {
 
       this.db
         .prepare(
-          "insert into users (id, name, role, title, status, created_at) values (?, ?, 'admin', ?, 'active', ?)"
+          "insert into users (id, name, role, custom_role_id, title, status, created_at) values (?, ?, 'admin', ?, ?, 'active', ?)"
         )
-        .run(userId, params.adminName.trim(), params.adminTitle.trim() || "School Admin", now);
+        .run(userId, params.adminName.trim(), SYSTEM_ADMIN_ROLE_ID, params.adminTitle.trim() || "School Admin", now);
+
+      const roleStmt = this.db.prepare(
+        "insert or ignore into custom_roles (id, name, description, base_role, permissions, is_system, created_at) values (?, ?, ?, ?, ?, 0, ?)"
+      );
+      for (const starter of STARTER_CUSTOM_ROLES) {
+        roleStmt.run(
+          starter.id,
+          starter.name,
+          starter.description,
+          starter.baseRole,
+          JSON.stringify(starter.permissions),
+          now
+        );
+      }
 
       this.db
         .prepare(
@@ -308,6 +398,9 @@ export class LocalStore implements DataStore {
         id: userId,
         name: params.adminName.trim(),
         role: "admin",
+        customRoleId: SYSTEM_ADMIN_ROLE_ID,
+        roleName: "School Admin",
+        permissions: [...ALL_PERMISSION_KEYS],
         title: params.adminTitle.trim() || "School Admin",
         status: "active",
         createdAt: now,
@@ -338,7 +431,7 @@ export class LocalStore implements DataStore {
         `select
           d.id as d_id, d.user_id as d_user_id, d.label as d_label, d.platform as d_platform,
           d.last_seen_at as d_last_seen_at, d.created_at as d_created_at, d.revoked_at as d_revoked_at,
-          u.id as u_id, u.name as u_name, u.role as u_role, u.title as u_title,
+          u.id as u_id, u.name as u_name, u.role as u_role, u.custom_role_id as u_custom_role_id, u.title as u_title,
           u.status as u_status, u.created_at as u_created_at, u.revoked_at as u_revoked_at
         from devices d
         join users u on u.id = d.user_id
@@ -354,12 +447,19 @@ export class LocalStore implements DataStore {
     const workspace = await this.getWorkspace();
     if (!workspace) return null;
 
+    const userRole = row.u_role as Role;
+    const customRoleId = row.u_custom_role_id ? String(row.u_custom_role_id) : null;
+    const meta = resolveUserRoleMeta(userRole, customRoleId, this.getRolesSync());
+
     return {
       workspace,
       user: {
         id: String(row.u_id),
         name: String(row.u_name),
-        role: row.u_role as Role,
+        role: userRole,
+        customRoleId,
+        roleName: meta.roleName,
+        permissions: meta.permissions,
         title: String(row.u_title),
         status: row.u_status as User["status"],
         createdAt: String(row.u_created_at),
@@ -470,6 +570,136 @@ export class LocalStore implements DataStore {
     return deviceRows.map((d) => String(d.id));
   }
 
+  async setUserRole(
+    userId: string,
+    params: { role: Role; customRoleId: string | null }
+  ): Promise<User | null> {
+    let effectiveRole: Role = params.role;
+    if (params.customRoleId) {
+      const roleRow = this.db
+        .prepare("select base_role from custom_roles where id = ?")
+        .get(params.customRoleId) as Record<string, unknown> | undefined;
+      if (!roleRow) return null;
+      effectiveRole = (roleRow.base_role as Role) || params.role;
+    }
+
+    const res = this.db
+      .prepare("update users set role = ?, custom_role_id = ? where id = ?")
+      .run(effectiveRole, params.customRoleId, userId);
+    if (res.changes === 0) return null;
+    return this.getUserById(userId);
+  }
+
+  async listRoles(): Promise<CustomRole[]> {
+    return this.getRolesSync();
+  }
+
+  async createRole(params: {
+    name: string;
+    description: string;
+    baseRole: Role;
+    permissions: PermissionKey[];
+  }): Promise<CustomRole> {
+    const id = `role_${crypto.randomUUID().slice(0, 8)}`;
+    const now = new Date().toISOString();
+    const cleanPerms =
+      params.baseRole === "admin" ? [...ALL_PERMISSION_KEYS] : normalizePermissions(params.permissions);
+    this.db
+      .prepare(
+        "insert into custom_roles (id, name, description, base_role, permissions, is_system, created_at) values (?, ?, ?, ?, ?, 0, ?)"
+      )
+      .run(
+        id,
+        params.name.trim(),
+        params.description.trim(),
+        params.baseRole,
+        JSON.stringify(cleanPerms),
+        now
+      );
+    return {
+      id,
+      name: params.name.trim(),
+      description: params.description.trim(),
+      baseRole: params.baseRole,
+      permissions: cleanPerms,
+      isSystem: false,
+      createdAt: now,
+    };
+  }
+
+  async updateRole(
+    roleId: string,
+    params: {
+      name?: string;
+      description?: string;
+      baseRole?: Role;
+      permissions?: PermissionKey[];
+    }
+  ): Promise<CustomRole | null> {
+    const row = this.db.prepare("select * from custom_roles where id = ?").get(roleId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) return null;
+    const current = this.mapCustomRole(row);
+    if (current.id === SYSTEM_ADMIN_ROLE_ID) {
+      return current;
+    }
+
+    const nextName = current.isSystem ? current.name : params.name?.trim() || current.name;
+    const nextDesc =
+      params.description !== undefined ? params.description.trim() : current.description;
+    const nextBaseRole = current.isSystem ? current.baseRole : params.baseRole || current.baseRole;
+    const nextPerms =
+      nextBaseRole === "admin"
+        ? [...ALL_PERMISSION_KEYS]
+        : params.permissions !== undefined
+        ? normalizePermissions(params.permissions)
+        : current.permissions;
+
+    this.db
+      .prepare(
+        "update custom_roles set name = ?, description = ?, base_role = ?, permissions = ? where id = ?"
+      )
+      .run(nextName, nextDesc, nextBaseRole, JSON.stringify(nextPerms), roleId);
+
+    if (!current.isSystem && params.baseRole && params.baseRole !== current.baseRole) {
+      this.db
+        .prepare("update users set role = ? where custom_role_id = ?")
+        .run(nextBaseRole, roleId);
+    }
+
+    return {
+      ...current,
+      name: nextName,
+      description: nextDesc,
+      baseRole: nextBaseRole,
+      permissions: nextPerms,
+    };
+  }
+
+  async deleteRole(roleId: string): Promise<boolean> {
+    const row = this.db.prepare("select is_system from custom_roles where id = ?").get(roleId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row || Boolean(row.is_system)) return false;
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db
+        .prepare("update users set role = 'staff', custom_role_id = null where custom_role_id = ?")
+        .run(roleId);
+      this.db
+        .prepare("update invites set role = 'staff', custom_role_id = null where custom_role_id = ?")
+        .run(roleId);
+      const res = this.db.prepare("delete from custom_roles where id = ? and is_system = 0").run(roleId);
+      this.db.exec("COMMIT");
+      return res.changes > 0;
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
   async listRoomsForUser(userId: string, role: Role): Promise<Room[]> {
     if (role === "admin") {
       const rows = this.db.prepare("select * from rooms order by is_default desc, name asc").all() as Array<
@@ -566,6 +796,37 @@ export class LocalStore implements DataStore {
     }
   }
 
+  async deleteRoom(roomId: string): Promise<boolean> {
+    const existing = this.db.prepare("select id from rooms where id = ?").get(roomId);
+    if (!existing) return false;
+
+    const itemFiles = this.db
+      .prepare(
+        "select storage_key from items where scope_type = 'room' and scope_id = ? and storage_key is not null"
+      )
+      .all(roomId) as Array<Record<string, unknown>>;
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db
+        .prepare("delete from items where scope_type = 'room' and scope_id = ?")
+        .run(roomId);
+      this.db.prepare("delete from room_members where room_id = ?").run(roomId);
+      this.db.prepare("delete from rooms where id = ?").run(roomId);
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+
+    for (const row of itemFiles) {
+      if (row.storage_key) {
+        await this.deleteStoredFile(String(row.storage_key));
+      }
+    }
+    return true;
+  }
+
   async canAccessScope(
     userId: string,
     role: Role,
@@ -610,8 +871,8 @@ export class LocalStore implements DataStore {
     this.db
       .prepare(
         `insert into invites
-         (id, code, kind, label, role, target_user_id, room_ids, max_uses, use_count, expires_at, created_by, created_at)
-         values (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`
+         (id, code, kind, label, role, custom_role_id, target_user_id, room_ids, max_uses, use_count, expires_at, created_by, created_at)
+         values (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`
       )
       .run(
         id,
@@ -619,6 +880,7 @@ export class LocalStore implements DataStore {
         params.kind,
         params.label.trim(),
         params.role,
+        params.customRoleId || null,
         params.targetUserId || null,
         JSON.stringify(params.roomIds || []),
         params.maxUses,
@@ -633,6 +895,7 @@ export class LocalStore implements DataStore {
       kind: params.kind,
       label: params.label.trim(),
       role: params.role,
+      customRoleId: params.customRoleId || null,
       targetUserId: params.targetUserId || null,
       roomIds: params.roomIds || [],
       maxUses: params.maxUses,
@@ -769,9 +1032,9 @@ export class LocalStore implements DataStore {
         const cleanTitle = (params.title || "").trim() || "Office Staff";
         this.db
           .prepare(
-            "insert into users (id, name, role, title, status, created_at) values (?, ?, ?, ?, 'active', ?)"
+            "insert into users (id, name, role, custom_role_id, title, status, created_at) values (?, ?, ?, ?, ?, 'active', ?)"
           )
-          .run(userId, cleanName, invite.role, cleanTitle, now);
+          .run(userId, cleanName, invite.role, invite.customRoleId || null, cleanTitle, now);
 
         const defaultRooms = this.db
           .prepare("select id from rooms where is_default = 1")
@@ -786,10 +1049,14 @@ export class LocalStore implements DataStore {
           rmStmt.run(rid, userId, now);
         }
 
+        const roleMeta = resolveUserRoleMeta(invite.role, invite.customRoleId, this.getRolesSync());
         user = {
           id: userId,
           name: cleanName,
           role: invite.role,
+          customRoleId: invite.customRoleId,
+          roleName: roleMeta.roleName,
+          permissions: roleMeta.permissions,
           title: cleanTitle,
           status: "active",
           createdAt: now,

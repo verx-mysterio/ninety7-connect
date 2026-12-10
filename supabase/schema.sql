@@ -1,6 +1,5 @@
--- Ninety7 Connect — Production Supabase Schema
--- Run this in your Supabase SQL Editor, then create a private storage bucket named "ninety7-files"
--- (or run the bucket insert at the bottom if using service role / dashboard).
+-- Ninety7 Connect — Production Supabase Schema (Idempotent / Safe to Re-run)
+-- Run this in your Supabase SQL Editor.
 
 create table if not exists workspaces (
   id text primary key,
@@ -8,15 +7,28 @@ create table if not exists workspaces (
   created_at timestamptz not null default now()
 );
 
+create table if not exists custom_roles (
+  id text primary key,
+  name text not null unique,
+  description text not null default '',
+  base_role text not null default 'staff' check (base_role in ('admin', 'staff')),
+  permissions jsonb not null default '[]'::jsonb,
+  is_system boolean not null default false,
+  created_at timestamptz not null default now()
+);
+
 create table if not exists users (
   id text primary key,
   name text not null,
   role text not null check (role in ('admin', 'staff')),
+  custom_role_id text references custom_roles(id) on delete set null,
   title text not null default 'Office Staff',
   status text not null default 'active' check (status in ('active', 'revoked')),
   created_at timestamptz not null default now(),
   revoked_at timestamptz
 );
+
+alter table users add column if not exists custom_role_id text references custom_roles(id) on delete set null;
 
 create table if not exists devices (
   id text primary key,
@@ -55,6 +67,7 @@ create table if not exists invites (
   kind text not null check (kind in ('join_user', 'link_device')),
   label text not null,
   role text not null default 'staff' check (role in ('admin', 'staff')),
+  custom_role_id text references custom_roles(id) on delete set null,
   target_user_id text references users(id) on delete cascade,
   room_ids jsonb not null default '[]'::jsonb,
   max_uses integer,
@@ -64,6 +77,8 @@ create table if not exists invites (
   created_by text not null references users(id),
   created_at timestamptz not null default now()
 );
+
+alter table invites add column if not exists custom_role_id text references custom_roles(id) on delete set null;
 
 create index if not exists idx_invites_code on invites(code);
 

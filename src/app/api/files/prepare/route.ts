@@ -1,10 +1,10 @@
 import { NextResponse } from "next/server";
-import { requireSession } from "@/lib/auth/guards";
+import { requirePermission, userHasPermission } from "@/lib/auth/guards";
 import { getStore } from "@/lib/store";
 import type { ScopeType } from "@/lib/types";
 
 export async function POST(req: Request) {
-  const auth = await requireSession(req);
+  const auth = await requirePermission(req, "upload_files");
   if ("error" in auth) return auth.error;
 
   const body = (await req.json()) as {
@@ -31,6 +31,10 @@ export async function POST(req: Request) {
       { error: `File exceeds the ${maxMb} MB limit.` },
       { status: 413 }
     );
+  }
+
+  if (scopeType === "dm" && !userHasPermission(auth.session, "direct_messages")) {
+    return NextResponse.json({ error: "Direct transfers disabled for your role." }, { status: 403 });
   }
 
   const store = getStore();

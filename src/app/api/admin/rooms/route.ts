@@ -1,10 +1,10 @@
 import { NextResponse } from "next/server";
-import { requireAdmin } from "@/lib/auth/guards";
+import { requirePermission } from "@/lib/auth/guards";
 import { publishRealtime } from "@/lib/realtime/bus";
 import { getStore } from "@/lib/store";
 
 export async function POST(req: Request) {
-  const auth = await requireAdmin(req);
+  const auth = await requirePermission(req, "create_rooms");
   if ("error" in auth) return auth.error;
 
   const body = (await req.json()) as {

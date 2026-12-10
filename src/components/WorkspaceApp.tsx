@@ -15,13 +15,17 @@ import {
   Hash,
   Image as ImageIcon,
   Laptop,
+  Lock,
   Menu,
+  Moon,
   Paperclip,
   QrCode,
   Search,
   Send,
   Shield,
   Smartphone,
+  Sparkles,
+  Sun,
   Trash2,
   UploadCloud,
   User as UserIcon,
@@ -29,6 +33,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { uploadAndCreateItem } from "@/lib/client-upload";
+import { hasAnyAdminPermission, type PermissionKey } from "@/lib/permissions";
 import type {
   BootstrapPayload,
   ItemType,
@@ -61,6 +66,29 @@ interface BeforeInstallPromptEvent extends Event {
   userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
 }
 
+const ITEM_BADGE_MAP: Record<ItemType, { label: string; cls: string }> = {
+  text: {
+    label: "Text",
+    cls: "bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300",
+  },
+  image: {
+    label: "Photo",
+    cls: "bg-sky-50 text-sky-700 dark:bg-sky-950/60 dark:text-sky-300",
+  },
+  video: {
+    label: "Video",
+    cls: "bg-purple-50 text-purple-700 dark:bg-purple-950/60 dark:text-purple-300",
+  },
+  pdf: {
+    label: "PDF",
+    cls: "bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300",
+  },
+  file: {
+    label: "File",
+    cls: "bg-amber-50 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300",
+  },
+};
+
 export function WorkspaceApp({
   bootstrap,
   onRefreshBootstrap,
@@ -70,7 +98,20 @@ export function WorkspaceApp({
   const device = bootstrap.device!;
   const workspace = bootstrap.workspace!;
 
+  const hasPerm = useCallback(
+    (perm: PermissionKey) =>
+      user.role === "admin" || (user.permissions || []).includes(perm),
+    [user.role, user.permissions]
+  );
+
+  const canSendText = hasPerm("send_text");
+  const canUploadFiles = hasPerm("upload_files");
+  const canDirectMsg = hasPerm("direct_messages");
+  const showAdminConsole =
+    user.role === "admin" || hasAnyAdminPermission(user.permissions || []);
+
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [darkMode, setDarkMode] = useState(false);
   const [channel, setChannel] = useState<ActiveChannel>({
     scopeType: "personal",
     scopeId: user.id,
@@ -87,6 +128,7 @@ export function WorkspaceApp({
   const [sending, setSending] = useState(false);
   const [uploadStatus, setUploadStatus] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
 
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -103,6 +145,43 @@ export function WorkspaceApp({
   channelRef.current = channel;
   const alertsRef = useRef(alertsEnabled);
   alertsRef.current = alertsEnabled;
+
+  const showToast = useCallback((msg: string) => {
+    setToastMsg(msg);
+    setTimeout(() => {
+      setToastMsg((cur) => (cur === msg ? null : cur));
+    }, 2400);
+  }, []);
+
+  useEffect(() => {
+    const saved = localStorage.getItem("n97_theme");
+    const isDark = saved === "dark";
+    setDarkMode(isDark);
+    document.documentElement.classList.toggle("dark", isDark);
+  }, []);
+
+  const toggleDarkMode = () => {
+    const next = !darkMode;
+    setDarkMode(next);
+    document.documentElement.classList.toggle("dark", next);
+    localStorage.setItem("n97_theme", next ? "dark" : "light");
+  };
+
+  // Fallback to My Devices if the currently open room was deleted
+  useEffect(() => {
+    if (
+      channel.scopeType === "room" &&
+      !bootstrap.rooms.some((r) => r.id === channel.scopeId)
+    ) {
+      setChannel({
+        scopeType: "personal",
+        scopeId: user.id,
+        title: "My Devices",
+        subtitle: `Synced across your ${bootstrap.myDevices.length} linked device(s)`,
+      });
+      showToast("Room was removed — switched to My Devices");
+    }
+  }, [bootstrap.rooms, bootstrap.myDevices.length, channel.scopeId, channel.scopeType, showToast, user.id]);
 
   useEffect(() => {
     if (typeof Notification !== "undefined" && Notification.permission === "granted") {
@@ -258,7 +337,7 @@ export function WorkspaceApp({
 
   const handleSendText = async () => {
     const trimmed = composerText.trim();
-    if (!trimmed || sending) return;
+    if (!trimmed || sending || !canSendText) return;
     setSending(true);
     setErrorBanner(null);
     try {
@@ -285,6 +364,7 @@ export function WorkspaceApp({
       const data = (await res.json()) as { item: ItemWithSender };
       setComposerText("");
       setItems((prev) => (prev.some((i) => i.id === data.item.id) ? prev : [data.item, ...prev]));
+      showToast("Sent");
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "Failed to send message");
     } finally {
@@ -293,7 +373,7 @@ export function WorkspaceApp({
   };
 
   const handleUploadFiles = async (files: File[]) => {
-    if (files.length === 0) return;
+    if (files.length === 0 || !canUploadFiles) return;
     setSending(true);
     setErrorBanner(null);
     try {
@@ -307,6 +387,7 @@ export function WorkspaceApp({
         });
         setItems((prev) => (prev.some((item) => item.id === created.id) ? prev : [created, ...prev]));
       }
+      showToast(files.length > 1 ? `Uploaded ${files.length} files` : "File shared");
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "Upload failed");
     } finally {
@@ -331,7 +412,7 @@ export function WorkspaceApp({
         }
       }
     }
-    if (pastedFiles.length > 0) {
+    if (pastedFiles.length > 0 && canUploadFiles) {
       e.preventDefault();
       await handleUploadFiles(pastedFiles);
     }
@@ -339,7 +420,7 @@ export function WorkspaceApp({
 
   const handleQuickPasteButton = async () => {
     try {
-      if (navigator.clipboard?.read) {
+      if (navigator.clipboard?.read && canUploadFiles) {
         const clipItems = await navigator.clipboard.read();
         for (const ci of clipItems) {
           const imgType = ci.types.find((t) => t.startsWith("image/"));
@@ -364,6 +445,7 @@ export function WorkspaceApp({
   const handleCopyText = async (id: string, text: string) => {
     await navigator.clipboard.writeText(text);
     setCopiedId(id);
+    showToast("Copied to clipboard");
     setTimeout(() => setCopiedId(null), 1800);
   };
 
@@ -371,6 +453,10 @@ export function WorkspaceApp({
     const res = await fetch(`/api/items/${itemId}`, { method: "DELETE" });
     if (res.ok) {
       setItems((prev) => prev.filter((i) => i.id !== itemId));
+      showToast("Item deleted");
+    } else {
+      const err = await res.json().catch(() => ({}));
+      setErrorBanner(err.error || "Could not delete item");
     }
   };
 
@@ -403,12 +489,14 @@ export function WorkspaceApp({
     { key: "file", label: "Files" },
   ];
 
+  const isDmBlocked = channel.scopeType === "dm" && !canDirectMsg;
+
   const renderSidebarContent = () => (
-    <div className="flex h-full flex-col bg-slate-900 text-slate-100">
-      <div className="flex items-center justify-between border-b border-slate-800 px-4 py-4">
+    <div className="flex h-full flex-col bg-slate-950 text-slate-100">
+      <div className="flex items-center justify-between border-b border-slate-800/80 px-4 py-4">
         <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-indigo-500 font-bold text-white">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-500 to-sky-500 text-sm font-extrabold text-white shadow-md">
               97
             </div>
             <div className="min-w-0">
@@ -416,10 +504,12 @@ export function WorkspaceApp({
               <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
                 <span
                   className={`h-2 w-2 rounded-full ${
-                    sseConnected ? "bg-emerald-400" : "bg-amber-400"
+                    sseConnected || bootstrap.storageMode === "supabase"
+                      ? "bg-emerald-400"
+                      : "bg-amber-400"
                   }`}
                 />
-                {sseConnected ? "Live Sync" : "Reconnecting"} · {bootstrap.storageMode === "supabase" ? "Cloud" : "Local"}
+                {bootstrap.storageMode === "supabase" ? "Cloud Sync" : sseConnected ? "Live Sync" : "Reconnecting"}
               </div>
             </div>
           </div>
@@ -450,8 +540,8 @@ export function WorkspaceApp({
             }
             className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-sm transition ${
               channel.scopeType === "personal"
-                ? "bg-indigo-600 font-semibold text-white"
-                : "text-slate-300 hover:bg-slate-800"
+                ? "bg-gradient-to-r from-indigo-600 to-indigo-500 font-semibold text-white shadow-sm"
+                : "text-slate-300 hover:bg-slate-800/80"
             }`}
           >
             <span className="flex items-center gap-2.5">
@@ -466,7 +556,7 @@ export function WorkspaceApp({
 
         <div>
           <div className="px-2 pb-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-            Office Rooms
+            Office Rooms ({bootstrap.rooms.length})
           </div>
           <div className="space-y-1">
             {bootstrap.rooms.map((room) => {
@@ -485,8 +575,8 @@ export function WorkspaceApp({
                   }
                   className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-sm transition ${
                     active
-                      ? "bg-indigo-600 font-semibold text-white"
-                      : "text-slate-300 hover:bg-slate-800"
+                      ? "bg-gradient-to-r from-indigo-600 to-indigo-500 font-semibold text-white shadow-sm"
+                      : "text-slate-300 hover:bg-slate-800/80"
                   }`}
                 >
                   <Hash className="h-4 w-4 shrink-0 text-slate-400" />
@@ -524,14 +614,16 @@ export function WorkspaceApp({
                     }
                     className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-sm transition ${
                       active
-                        ? "bg-indigo-600 font-semibold text-white"
-                        : "text-slate-300 hover:bg-slate-800"
+                        ? "bg-gradient-to-r from-indigo-600 to-indigo-500 font-semibold text-white shadow-sm"
+                        : "text-slate-300 hover:bg-slate-800/80"
                     }`}
                   >
                     <UserIcon className="h-4 w-4 shrink-0 text-slate-400" />
                     <div className="min-w-0">
                       <div className="truncate">{member.name}</div>
-                      <div className="truncate text-[10px] text-slate-400">{member.title}</div>
+                      <div className="truncate text-[10px] text-slate-400">
+                        {member.roleName || member.title}
+                      </div>
                     </div>
                   </button>
                 );
@@ -541,12 +633,12 @@ export function WorkspaceApp({
         </div>
       </div>
 
-      <div className="space-y-2 border-t border-slate-800 p-3">
+      <div className="space-y-2 border-t border-slate-800/80 p-3">
         <div className="grid grid-cols-2 gap-2">
           <button
             type="button"
             onClick={() => setDevicesModalOpen(true)}
-            className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-800 px-2.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700"
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-2.5 py-2 text-xs font-medium text-slate-200 ring-1 ring-slate-800 hover:bg-slate-800"
           >
             <QrCode className="h-3.5 w-3.5 text-sky-400" />
             Pair Device
@@ -554,7 +646,7 @@ export function WorkspaceApp({
           <button
             type="button"
             onClick={toggleAlerts}
-            className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-800 px-2.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700"
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-2.5 py-2 text-xs font-medium text-slate-200 ring-1 ring-slate-800 hover:bg-slate-800"
           >
             {alertsEnabled ? (
               <Bell className="h-3.5 w-3.5 text-emerald-400" />
@@ -565,14 +657,14 @@ export function WorkspaceApp({
           </button>
         </div>
 
-        {user.role === "admin" && (
+        {showAdminConsole && (
           <button
             type="button"
             onClick={() => setAdminModalOpen(true)}
             className="flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-500/20 px-3 py-2 text-xs font-semibold text-indigo-300 ring-1 ring-indigo-500/40 hover:bg-indigo-500/30"
           >
             <Shield className="h-3.5 w-3.5" />
-            Admin Console & QR Invites
+            Admin & Role Console
           </button>
         )}
 
@@ -587,9 +679,14 @@ export function WorkspaceApp({
           </button>
         )}
 
-        <div className="rounded-xl bg-slate-950/60 px-3 py-2 text-[11px]">
-          <div className="truncate font-semibold text-slate-200">{user.name}</div>
-          <div className="truncate text-slate-400">
+        <div className="rounded-xl bg-slate-900/90 px-3 py-2 text-[11px] ring-1 ring-slate-800/80">
+          <div className="flex items-center justify-between gap-2">
+            <span className="truncate font-semibold text-slate-100">{user.name}</span>
+            <span className="shrink-0 rounded-md bg-indigo-500/20 px-1.5 py-0.5 text-[10px] font-medium text-indigo-300">
+              {user.roleName}
+            </span>
+          </div>
+          <div className="mt-0.5 truncate text-slate-400">
             {device.label} · {device.platform}
           </div>
         </div>
@@ -599,8 +696,9 @@ export function WorkspaceApp({
 
   return (
     <div
-      className="relative flex h-screen overflow-hidden bg-slate-50"
+      className="relative flex h-screen overflow-hidden bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100"
       onDragOver={(e) => {
+        if (!canUploadFiles || isDmBlocked) return;
         e.preventDefault();
         setDragging(true);
       }}
@@ -610,6 +708,7 @@ export function WorkspaceApp({
       onDrop={async (e) => {
         e.preventDefault();
         setDragging(false);
+        if (!canUploadFiles || isDmBlocked) return;
         const files = Array.from(e.dataTransfer?.files || []);
         if (files.length > 0) {
           await handleUploadFiles(files);
@@ -618,7 +717,7 @@ export function WorkspaceApp({
     >
       {/* Drag & Drop Overlay */}
       {dragging && (
-        <div className="pointer-events-none fixed inset-0 z-50 flex flex-col items-center justify-center bg-indigo-950/75 text-white backdrop-blur-xs">
+        <div className="pointer-events-none fixed inset-0 z-50 flex flex-col items-center justify-center bg-indigo-950/80 text-white backdrop-blur-xs">
           <UploadCloud className="mb-3 h-14 w-14 text-sky-300" />
           <div className="text-xl font-bold">Drop files to share into {channel.title}</div>
           <div className="mt-1 text-sm text-indigo-200">
@@ -634,41 +733,59 @@ export function WorkspaceApp({
       {sidebarOpen && (
         <div className="fixed inset-0 z-40 flex md:hidden">
           <div className="w-72 shrink-0">{renderSidebarContent()}</div>
-          <div className="flex-1 bg-slate-900/50" onClick={() => setSidebarOpen(false)} />
+          <div className="flex-1 bg-slate-950/60" onClick={() => setSidebarOpen(false)} />
         </div>
       )}
 
       {/* Main Content */}
       <main className="flex min-w-0 flex-1 flex-col">
         {/* Header + Search + Filters */}
-        <header className="border-b border-slate-200 bg-white px-4 py-3 sm:px-6">
+        <header className="border-b border-slate-200 bg-white/95 px-4 py-3 backdrop-blur-sm dark:border-slate-800 dark:bg-slate-900/95 sm:px-6">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex min-w-0 items-center gap-3">
               <button
                 type="button"
                 onClick={() => setSidebarOpen(true)}
-                className="rounded-xl border border-slate-200 p-2 text-slate-600 hover:bg-slate-50 md:hidden"
+                className="rounded-xl border border-slate-200 p-2 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 md:hidden"
                 aria-label="Open menu"
               >
                 <Menu className="h-5 w-5" />
               </button>
               <div className="min-w-0">
-                <h1 className="truncate text-base font-bold text-slate-900 sm:text-lg">
-                  {channel.title}
-                </h1>
-                <p className="truncate text-xs text-slate-500">{channel.subtitle}</p>
+                <div className="flex items-center gap-2">
+                  <h1 className="truncate text-base font-bold text-slate-900 dark:text-white sm:text-lg">
+                    {channel.title}
+                  </h1>
+                  <span className="hidden rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300 sm:inline-block">
+                    {items.length} item{items.length === 1 ? "" : "s"}
+                  </span>
+                </div>
+                <p className="truncate text-xs text-slate-500 dark:text-slate-400">
+                  {channel.subtitle}
+                </p>
               </div>
             </div>
 
-            <div className="relative w-full sm:w-64">
-              <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
-              <input
-                type="search"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search text, files, staff..."
-                className="w-full rounded-xl border border-slate-200 bg-slate-50 py-1.5 pr-3 pl-9 text-xs text-slate-800 outline-none focus:border-indigo-400 focus:bg-white"
-              />
+            <div className="flex w-full items-center gap-2 sm:w-auto">
+              <div className="relative flex-1 sm:w-64">
+                <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="search"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Search text, files, staff..."
+                  className="w-full rounded-xl border border-slate-200 bg-slate-50 py-1.5 pr-3 pl-9 text-xs text-slate-800 outline-none focus:border-indigo-400 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:bg-slate-900"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={toggleDarkMode}
+                className="rounded-xl border border-slate-200 bg-slate-50 p-2 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
+                title={darkMode ? "Switch to Light Mode" : "Switch to Dark Mode"}
+                aria-label="Toggle theme"
+              >
+                {darkMode ? <Sun className="h-4 w-4 text-amber-400" /> : <Moon className="h-4 w-4" />}
+              </button>
             </div>
           </div>
 
@@ -680,8 +797,8 @@ export function WorkspaceApp({
                 onClick={() => setTypeFilter(opt.key)}
                 className={`rounded-full px-3 py-1 text-xs font-medium transition ${
                   typeFilter === opt.key
-                    ? "bg-indigo-600 text-white"
-                    : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                    ? "bg-indigo-600 text-white shadow-2xs"
+                    : "bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
                 }`}
               >
                 {opt.label}
@@ -693,7 +810,7 @@ export function WorkspaceApp({
         {/* Items Timeline */}
         <div className="flex-1 overflow-y-auto px-4 py-4 sm:px-6">
           {errorBanner && (
-            <div className="mb-4 flex items-center justify-between rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-700">
+            <div className="mx-auto mb-4 flex max-w-4xl items-center justify-between rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-700 dark:border-rose-900/50 dark:bg-rose-950/40 dark:text-rose-300">
               <span>{errorBanner}</span>
               <button type="button" onClick={() => setErrorBanner(null)}>
                 <X className="h-4 w-4" />
@@ -702,42 +819,57 @@ export function WorkspaceApp({
           )}
 
           {loadingItems ? (
-            <div className="py-12 text-center text-sm text-slate-500">Loading shared items...</div>
+            <div className="py-12 text-center text-sm text-slate-500 dark:text-slate-400">
+              Loading shared items...
+            </div>
           ) : items.length === 0 ? (
-            <div className="mx-auto mt-10 max-w-md rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-center">
-              <UploadCloud className="mx-auto mb-3 h-10 w-10 text-indigo-400" />
-              <h3 className="text-sm font-semibold text-slate-900">Nothing shared here yet</h3>
-              <p className="mt-1 text-xs text-slate-500">
-                Paste copied text or screenshots (<kbd className="rounded bg-slate-100 px-1">Ctrl+V</kbd>),
-                drag & drop photos/videos/PDFs, or use the attach button below.
+            <div className="mx-auto mt-10 max-w-md rounded-3xl border border-dashed border-slate-300 bg-white p-8 text-center shadow-2xs dark:border-slate-700 dark:bg-slate-900">
+              <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-50 text-indigo-500 dark:bg-indigo-950 dark:text-indigo-400">
+                <Sparkles className="h-6 w-6" />
+              </div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                Nothing shared here yet
+              </h3>
+              <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
+                {canSendText || canUploadFiles
+                  ? "Paste copied text or screenshots (Ctrl+V), drag & drop photos/videos/PDFs, or use the attach button below."
+                  : "Items shared into this room will appear here automatically."}
               </p>
             </div>
           ) : (
             <div className="mx-auto max-w-4xl space-y-3">
               {items.map((item) => {
-                const canDelete = user.role === "admin" || item.senderUserId === user.id;
+                const canDelete =
+                  hasPerm("delete_any_item") ||
+                  (item.senderUserId === user.id && hasPerm("delete_own_items"));
                 const urls = item.textContent ? extractUrls(item.textContent) : [];
                 const fileUrl = `/api/files/${item.id}`;
                 const downloadUrl = `/api/files/${item.id}?download=1`;
+                const badge = ITEM_BADGE_MAP[item.itemType] || ITEM_BADGE_MAP.file;
 
                 return (
                   <article
                     key={item.id}
-                    className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs transition hover:border-slate-300"
+                    className="rounded-2xl border border-slate-200/90 bg-white p-4 shadow-2xs transition hover:border-indigo-200 hover:shadow-sm dark:border-slate-800 dark:bg-slate-900 dark:hover:border-slate-700"
                   >
                     <div className="flex items-start justify-between gap-3">
                       <div className="flex min-w-0 items-center gap-2.5">
-                        <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-indigo-100 text-xs font-bold text-indigo-700">
+                        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-indigo-100 to-sky-100 text-xs font-bold text-indigo-700 dark:from-indigo-950 dark:to-sky-950 dark:text-indigo-300">
                           {item.senderName.slice(0, 2).toUpperCase()}
                         </div>
                         <div className="min-w-0">
                           <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                            <span className="font-semibold text-slate-900">{item.senderName}</span>
+                            <span className="font-semibold text-slate-900 dark:text-white">
+                              {item.senderName}
+                            </span>
                             {item.senderDeviceLabel && (
-                              <span className="rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600">
+                              <span className="rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
                                 {item.senderDeviceLabel}
                               </span>
                             )}
+                            <span className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${badge.cls}`}>
+                              {badge.label}
+                            </span>
                           </div>
                           <div className="text-[11px] text-slate-400">
                             {new Date(item.createdAt).toLocaleString()}
@@ -750,7 +882,7 @@ export function WorkspaceApp({
                           <button
                             type="button"
                             onClick={() => handleCopyText(item.id, item.textContent!)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
                           >
                             {copiedId === item.id ? (
                               <Check className="h-3.5 w-3.5 text-emerald-600" />
@@ -764,7 +896,7 @@ export function WorkspaceApp({
                           <button
                             type="button"
                             onClick={() => handleDeleteItem(item.id)}
-                            className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                            className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/50 dark:hover:text-rose-400"
                             title="Delete item"
                           >
                             <Trash2 className="h-4 w-4" />
@@ -775,7 +907,7 @@ export function WorkspaceApp({
 
                     {item.textContent && (
                       <div className="mt-3">
-                        <p className="whitespace-pre-wrap break-words rounded-xl bg-slate-50 px-3.5 py-2.5 text-sm text-slate-800">
+                        <p className="whitespace-pre-wrap break-words rounded-xl bg-slate-50 px-3.5 py-2.5 text-sm text-slate-800 dark:bg-slate-950/70 dark:text-slate-200">
                           {item.textContent}
                         </p>
                         {urls.length > 0 && (
@@ -786,7 +918,7 @@ export function WorkspaceApp({
                                 href={u}
                                 target="_blank"
                                 rel="noopener noreferrer"
-                                className="inline-flex items-center gap-1 rounded-lg bg-indigo-50 px-2.5 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-100"
+                                className="inline-flex items-center gap-1 rounded-lg bg-indigo-50 px-2.5 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-100 dark:bg-indigo-950/60 dark:text-indigo-300 dark:hover:bg-indigo-900/60"
                               >
                                 <ExternalLink className="h-3 w-3" />
                                 <span className="max-w-xs truncate">{u}</span>
@@ -802,15 +934,15 @@ export function WorkspaceApp({
                         <button
                           type="button"
                           onClick={() => setPreviewItem(item)}
-                          className="group relative block overflow-hidden rounded-xl border border-slate-200 bg-slate-100"
+                          className="group relative block overflow-hidden rounded-xl border border-slate-200 bg-slate-100 dark:border-slate-800 dark:bg-slate-950"
                         >
                           <img
                             src={fileUrl}
                             alt={item.fileName || "Shared photo"}
-                            className="max-h-80 w-auto object-contain"
+                            className="max-h-80 w-auto object-contain transition group-hover:scale-[1.01]"
                           />
                         </button>
-                        <div className="mt-2 flex items-center justify-between text-xs text-slate-500">
+                        <div className="mt-2 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
                           <span className="flex items-center gap-1.5 truncate">
                             <ImageIcon className="h-3.5 w-3.5 text-sky-500" />
                             {item.fileName} · {formatBytes(item.fileSize)}
@@ -819,13 +951,13 @@ export function WorkspaceApp({
                             <button
                               type="button"
                               onClick={() => setPreviewItem(item)}
-                              className="font-medium text-indigo-600 hover:underline"
+                              className="font-medium text-indigo-600 hover:underline dark:text-indigo-400"
                             >
                               Zoom
                             </button>
                             <a
                               href={downloadUrl}
-                              className="inline-flex items-center gap-1 font-medium text-slate-700 hover:text-indigo-600"
+                              className="inline-flex items-center gap-1 font-medium text-slate-700 hover:text-indigo-600 dark:text-slate-200 dark:hover:text-indigo-400"
                             >
                               <Download className="h-3.5 w-3.5" />
                               Save
@@ -844,7 +976,7 @@ export function WorkspaceApp({
                           playsInline
                           className="max-h-80 w-full rounded-xl bg-black"
                         />
-                        <div className="mt-2 flex items-center justify-between text-xs text-slate-500">
+                        <div className="mt-2 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
                           <span className="flex items-center gap-1.5 truncate">
                             <Film className="h-3.5 w-3.5 text-purple-500" />
                             {item.fileName} · {formatBytes(item.fileSize)}
@@ -853,14 +985,14 @@ export function WorkspaceApp({
                             <button
                               type="button"
                               onClick={() => setPreviewItem(item)}
-                              className="inline-flex items-center gap-1 font-medium text-indigo-600 hover:underline"
+                              className="inline-flex items-center gap-1 font-medium text-indigo-600 hover:underline dark:text-indigo-400"
                             >
                               <Eye className="h-3.5 w-3.5" />
                               Theater
                             </button>
                             <a
                               href={downloadUrl}
-                              className="inline-flex items-center gap-1 font-medium text-slate-700 hover:text-indigo-600"
+                              className="inline-flex items-center gap-1 font-medium text-slate-700 hover:text-indigo-600 dark:text-slate-200 dark:hover:text-indigo-400"
                             >
                               <Download className="h-3.5 w-3.5" />
                               Download
@@ -871,13 +1003,13 @@ export function WorkspaceApp({
                     )}
 
                     {(item.itemType === "pdf" || item.itemType === "file") && item.storageKey && (
-                      <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-3">
+                      <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-3 dark:border-slate-800 dark:bg-slate-950/60">
                         <div className="flex min-w-0 items-center gap-3">
                           <div
                             className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${
                               item.itemType === "pdf"
-                                ? "bg-rose-100 text-rose-600"
-                                : "bg-sky-100 text-sky-600"
+                                ? "bg-rose-100 text-rose-600 dark:bg-rose-950 dark:text-rose-400"
+                                : "bg-sky-100 text-sky-600 dark:bg-sky-950 dark:text-sky-400"
                             }`}
                           >
                             {item.itemType === "pdf" ? (
@@ -887,10 +1019,10 @@ export function WorkspaceApp({
                             )}
                           </div>
                           <div className="min-w-0">
-                            <div className="truncate text-sm font-semibold text-slate-900">
+                            <div className="truncate text-sm font-semibold text-slate-900 dark:text-white">
                               {item.fileName}
                             </div>
-                            <div className="text-xs text-slate-500">
+                            <div className="text-xs text-slate-500 dark:text-slate-400">
                               {formatBytes(item.fileSize)}
                               {item.mimeType ? ` · ${item.mimeType}` : ""}
                             </div>
@@ -901,7 +1033,7 @@ export function WorkspaceApp({
                             <button
                               type="button"
                               onClick={() => setPreviewItem(item)}
-                              className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-100"
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 dark:border-indigo-800 dark:bg-indigo-950 dark:text-indigo-300"
                             >
                               <Eye className="h-3.5 w-3.5" />
                               View PDF
@@ -909,7 +1041,7 @@ export function WorkspaceApp({
                           )}
                           <a
                             href={downloadUrl}
-                            className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800"
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 dark:bg-indigo-600 dark:hover:bg-indigo-500"
                           >
                             <Download className="h-3.5 w-3.5" />
                             Download
@@ -925,77 +1057,106 @@ export function WorkspaceApp({
         </div>
 
         {/* Sticky Universal Composer & Dropzone */}
-        <footer className="border-t border-slate-200 bg-white px-4 py-3 sm:px-6">
+        <footer className="border-t border-slate-200 bg-white px-4 py-3 dark:border-slate-800 dark:bg-slate-900 sm:px-6">
           <div className="mx-auto max-w-4xl">
-            {uploadStatus && (
-              <div className="mb-2 flex items-center gap-2 rounded-lg bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-700">
-                <UploadCloud className="h-4 w-4 animate-pulse" />
-                {uploadStatus}
+            {isDmBlocked || (!canSendText && !canUploadFiles) ? (
+              <div className="flex items-center justify-center gap-2 rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400">
+                <Lock className="h-4 w-4" />
+                {isDmBlocked
+                  ? "Direct messaging is disabled for your current role."
+                  : `Read-only mode (${user.roleName}): you can view and download items here.`}
               </div>
-            )}
+            ) : (
+              <>
+                {uploadStatus && (
+                  <div className="mb-2 flex items-center gap-2 rounded-lg bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300">
+                    <UploadCloud className="h-4 w-4 animate-pulse" />
+                    {uploadStatus}
+                  </div>
+                )}
 
-            <div className="flex flex-col gap-2 rounded-2xl border border-slate-300 bg-slate-50 p-2 focus-within:border-indigo-500 focus-within:bg-white">
-              <textarea
-                rows={2}
-                value={composerText}
-                onChange={(e) => setComposerText(e.target.value)}
-                onPaste={handlePasteEvent}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey) {
-                    e.preventDefault();
-                    handleSendText();
-                  }
-                }}
-                placeholder={`Paste text, links, or Ctrl+V screenshots into ${channel.title}...`}
-                className="w-full resize-none bg-transparent px-2 py-1 text-sm text-slate-900 outline-none placeholder:text-slate-400"
-              />
-              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200/80 pt-2">
-                <div className="flex items-center gap-1.5">
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    multiple
-                    className="hidden"
-                    onChange={async (e) => {
-                      const list = Array.from(e.target.files || []);
-                      e.target.value = "";
-                      await handleUploadFiles(list);
-                    }}
-                  />
-                  <button
-                    type="button"
-                    disabled={sending}
-                    onClick={() => fileInputRef.current?.click()}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
-                  >
-                    <Paperclip className="h-3.5 w-3.5 text-indigo-600" />
-                    Files / Photos / Video / PDF
-                  </button>
-                  <button
-                    type="button"
-                    disabled={sending}
-                    onClick={handleQuickPasteButton}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
-                  >
-                    <ClipboardPaste className="h-3.5 w-3.5 text-sky-600" />
-                    Paste
-                  </button>
+                <div className="flex flex-col gap-2 rounded-2xl border border-slate-300 bg-slate-50 p-2 focus-within:border-indigo-500 focus-within:bg-white dark:border-slate-700 dark:bg-slate-950 dark:focus-within:bg-slate-900">
+                  {canSendText && (
+                    <textarea
+                      rows={2}
+                      value={composerText}
+                      onChange={(e) => setComposerText(e.target.value)}
+                      onPaste={handlePasteEvent}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !e.shiftKey) {
+                          e.preventDefault();
+                          handleSendText();
+                        }
+                      }}
+                      placeholder={`Paste text, links, or Ctrl+V screenshots into ${channel.title}...`}
+                      className="w-full resize-none bg-transparent px-2 py-1 text-sm text-slate-900 outline-none placeholder:text-slate-400 dark:text-slate-100"
+                    />
+                  )}
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200/80 pt-2 dark:border-slate-800">
+                    <div className="flex items-center gap-1.5">
+                      {canUploadFiles && (
+                        <>
+                          <input
+                            ref={fileInputRef}
+                            type="file"
+                            multiple
+                            className="hidden"
+                            onChange={async (e) => {
+                              const list = Array.from(e.target.files || []);
+                              e.target.value = "";
+                              await handleUploadFiles(list);
+                            }}
+                          />
+                          <button
+                            type="button"
+                            disabled={sending}
+                            onClick={() => fileInputRef.current?.click()}
+                            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                          >
+                            <Paperclip className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                            Files / Photos / Video / PDF
+                          </button>
+                        </>
+                      )}
+                      {canSendText && (
+                        <button
+                          type="button"
+                          disabled={sending}
+                          onClick={handleQuickPasteButton}
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                        >
+                          <ClipboardPaste className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
+                          Paste
+                        </button>
+                      )}
+                    </div>
+
+                    {canSendText && (
+                      <button
+                        type="button"
+                        disabled={sending || !composerText.trim()}
+                        onClick={handleSendText}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-40"
+                      >
+                        <Send className="h-3.5 w-3.5" />
+                        Send
+                      </button>
+                    )}
+                  </div>
                 </div>
-
-                <button
-                  type="button"
-                  disabled={sending || !composerText.trim()}
-                  onClick={handleSendText}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-40"
-                >
-                  <Send className="h-3.5 w-3.5" />
-                  Send
-                </button>
-              </div>
-            </div>
+              </>
+            )}
           </div>
         </footer>
       </main>
+
+      {/* Floating Toast */}
+      {toastMsg && (
+        <div className="fixed right-5 bottom-24 z-50 flex items-center gap-2 rounded-xl bg-slate-900 px-4 py-2.5 text-xs font-semibold text-white shadow-lg dark:bg-indigo-600">
+          <Check className="h-4 w-4 text-emerald-400 dark:text-white" />
+          {toastMsg}
+        </div>
+      )}
 
       <PreviewModal item={previewItem} onClose={() => setPreviewItem(null)} />
       <LinkDeviceModal
@@ -1005,12 +1166,15 @@ export function WorkspaceApp({
         currentDeviceId={device.id}
         onDevicesChanged={onRefreshBootstrap}
       />
-      {user.role === "admin" && (
+      {showAdminConsole && (
         <AdminPanel
           open={adminModalOpen}
           onClose={() => setAdminModalOpen(false)}
           currentUserId={user.id}
+          currentUserRole={user.role}
+          currentUserPermissions={user.permissions || []}
           onWorkspaceChanged={onRefreshBootstrap}
+          onNotify={showToast}
         />
       )}
     </div>

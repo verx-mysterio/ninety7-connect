@@ -1,10 +1,10 @@
 import { NextResponse } from "next/server";
-import { requireSession } from "@/lib/auth/guards";
+import { requirePermission } from "@/lib/auth/guards";
 import { getStore } from "@/lib/store";
 import type { ScopeType } from "@/lib/types";
 
 export async function POST(req: Request) {
-  const auth = await requireSession(req);
+  const auth = await requirePermission(req, "upload_files");
   if ("error" in auth) return auth.error;
 
   const formData = await req.formData();

@@ -186,4 +186,94 @@ describe("Ninety7 Connect LocalStore & Auth Lifecycle", () => {
     expect(fs.existsSync(readTarget.filePath)).toBe(false);
     expect(canonicalDmScopeId("b", "a")).toBe("a__b");
   });
+
+  it("supports custom roles, permission updates, staff role assignment, and deleting rooms", async () => {
+    const setup = await store.setupWorkspace({
+      schoolName: "Ninety7 Public School",
+      adminName: "Principal",
+      adminTitle: "Admin",
+      deviceLabel: "Office PC",
+      platform: "Windows PC",
+    });
+
+    const rolesBefore = await store.listRoles();
+    expect(rolesBefore.some((r) => r.id === "role_admin")).toBe(true);
+    expect(rolesBefore.some((r) => r.id === "role_staff")).toBe(true);
+
+    const customRole = await store.createRole({
+      name: "Accounts Lead",
+      description: "Can moderate accounts and invite staff",
+      baseRole: "staff",
+      permissions: ["send_text", "upload_files", "manage_invites", "delete_any_item"],
+    });
+    expect(customRole.permissions).toContain("manage_invites");
+
+    const invite = await store.createInvite({
+      kind: "join_user",
+      label: "Accounts Lead Invite",
+      role: customRole.baseRole,
+      customRoleId: customRole.id,
+      roomIds: [],
+      maxUses: 1,
+      expiresInHours: 24,
+      createdBy: setup.user.id,
+    });
+
+    const joined = await store.redeemInvite({
+      code: invite.code,
+      name: "Meera Nair",
+      title: "Accounts Lead",
+      deviceLabel: "Meera Laptop",
+      platform: "Windows PC",
+    });
+    expect(joined.ok).toBe(true);
+    if (!joined.ok) return;
+
+    expect(joined.user.roleName).toBe("Accounts Lead");
+    expect(joined.user.permissions).toContain("delete_any_item");
+
+    const updatedRole = await store.updateRole(customRole.id, {
+      permissions: ["send_text"],
+    });
+    expect(updatedRole?.permissions).toEqual(["send_text"]);
+
+    const refreshedUser = await store.getUserById(joined.user.id);
+    expect(refreshedUser?.permissions).toEqual(["send_text"]);
+
+    const deletedRole = await store.deleteRole(customRole.id);
+    expect(deletedRole).toBe(true);
+    const afterDeleteUser = await store.getUserById(joined.user.id);
+    expect(afterDeleteUser?.roleName).toBe("Staff Member");
+
+    const tempRoom = await store.createRoom({
+      name: "Temp Event Room",
+      description: "Annual day",
+      createdBy: setup.user.id,
+    });
+    const upTarget = await store.createUploadTarget({
+      fileName: "banner.png",
+      mimeType: "image/png",
+      scopeType: "room",
+      scopeId: tempRoom.id,
+    });
+    await store.writeFileBytes(upTarget.storageKey, Buffer.from("pngdata"));
+    await store.createItem({
+      scopeType: "room",
+      scopeId: tempRoom.id,
+      senderUserId: setup.user.id,
+      senderDeviceId: setup.device.id,
+      itemType: "image",
+      fileName: "banner.png",
+      fileSize: 7,
+      mimeType: "image/png",
+      storageKey: upTarget.storageKey,
+    });
+
+    const fileTarget = await store.getFileReadTarget(upTarget.storageKey);
+    expect(fs.existsSync(fileTarget.filePath)).toBe(true);
+
+    const roomDeleted = await store.deleteRoom(tempRoom.id);
+    expect(roomDeleted).toBe(true);
+    expect(fs.existsSync(fileTarget.filePath)).toBe(false);
+  });
 });

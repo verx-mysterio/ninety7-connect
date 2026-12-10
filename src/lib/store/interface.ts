@@ -1,4 +1,6 @@
+import type { PermissionKey } from "@/lib/permissions";
 import type {
+  CustomRole,
   Device,
   Invite,
   InviteKind,
@@ -17,6 +19,7 @@ export interface CreateInviteParams {
   kind: InviteKind;
   label: string;
   role: Role;
+  customRoleId?: string | null;
   targetUserId?: string | null;
   roomIds: string[];
   maxUses: number | null;
@@ -75,6 +78,28 @@ export interface DataStore {
   listActiveStaff(): Promise<User[]>;
   listAllStaffWithDevices(): Promise<StaffWithDevices[]>;
   revokeUser(userId: string): Promise<string[]>;
+  setUserRole(
+    userId: string,
+    params: { role: Role; customRoleId: string | null }
+  ): Promise<User | null>;
+
+  listRoles(): Promise<CustomRole[]>;
+  createRole(params: {
+    name: string;
+    description: string;
+    baseRole: Role;
+    permissions: PermissionKey[];
+  }): Promise<CustomRole>;
+  updateRole(
+    roleId: string,
+    params: {
+      name?: string;
+      description?: string;
+      baseRole?: Role;
+      permissions?: PermissionKey[];
+    }
+  ): Promise<CustomRole | null>;
+  deleteRole(roleId: string): Promise<boolean>;
 
   listRoomsForUser(userId: string, role: Role): Promise<Room[]>;
   listAllRooms(): Promise<Array<Room & { memberIds: string[] }>>;
@@ -85,6 +110,7 @@ export interface DataStore {
     memberIds?: string[];
   }): Promise<Room>;
   setRoomMembers(roomId: string, userIds: string[]): Promise<void>;
+  deleteRoom(roomId: string): Promise<boolean>;
   canAccessScope(
     userId: string,
     role: Role,

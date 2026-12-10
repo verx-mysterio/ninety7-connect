@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { requireSession } from "@/lib/auth/guards";
+import { requireSession, userHasPermission } from "@/lib/auth/guards";
 import { publishRealtime } from "@/lib/realtime/bus";
 import { getStore } from "@/lib/store";
 import type { ItemType, ScopeType } from "@/lib/types";
@@ -82,6 +82,25 @@ export async function POST(req: Request) {
 
   if (!textContent && !storageKey) {
     return NextResponse.json({ error: "Provide text or an uploaded file." }, { status: 400 });
+  }
+
+  if (scopeType === "dm" && !userHasPermission(auth.session, "direct_messages")) {
+    return NextResponse.json(
+      { error: "Your role does not permit sending Direct messages." },
+      { status: 403 }
+    );
+  }
+  if (storageKey && !userHasPermission(auth.session, "upload_files")) {
+    return NextResponse.json(
+      { error: "Your role does not permit uploading files." },
+      { status: 403 }
+    );
+  }
+  if (!storageKey && textContent && !userHasPermission(auth.session, "send_text")) {
+    return NextResponse.json(
+      { error: "Your role does not permit sending text messages." },
+      { status: 403 }
+    );
   }
 
   if (storageKey && !storageKey.startsWith(`${scopeType}/${scopeId}/`)) {

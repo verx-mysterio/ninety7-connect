@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { requireAdmin } from "@/lib/auth/guards";
+import { requirePermission } from "@/lib/auth/guards";
 import { publishRealtime } from "@/lib/realtime/bus";
 import { getStore } from "@/lib/store";
 
@@ -7,7 +7,7 @@ export async function POST(
   req: Request,
   context: { params: Promise<{ id: string }> }
 ) {
-  const auth = await requireAdmin(req);
+  const auth = await requirePermission(req, "manage_staff");
   if ("error" in auth) return auth.error;
 
   const { id } = await context.params;

@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { requireSession } from "@/lib/auth/guards";
+import { requireSession, userHasPermission } from "@/lib/auth/guards";
 import { publishRealtime } from "@/lib/realtime/bus";
 import { getStore } from "@/lib/store";
 
@@ -18,10 +18,12 @@ export async function DELETE(
   }
 
   const { user } = auth.session;
-  const canDelete = user.role === "admin" || existing.senderUserId === user.id;
-  if (!canDelete) {
+  const canDeleteAny = userHasPermission(auth.session, "delete_any_item");
+  const canDeleteOwn =
+    existing.senderUserId === user.id && userHasPermission(auth.session, "delete_own_items");
+  if (!canDeleteAny && !canDeleteOwn) {
     return NextResponse.json(
-      { error: "Only the sender or an admin can delete this item." },
+      { error: "Your role does not permit deleting this item." },
       { status: 403 }
     );
   }

@@ -64,6 +64,7 @@ export async function GET(req: Request) {
         name: s.name,
         title: s.title,
         role: s.role,
+        roleName: s.roleName,
         status: s.status,
       })),
     };
