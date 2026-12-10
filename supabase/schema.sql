@@ -84,6 +84,10 @@ create table if not exists items (
 
 create index if not exists idx_items_scope_created on items(scope_type, scope_id, created_at desc);
 
+-- Ensure service_role has full access and keep tables private from public anon access
+grant usage on schema public to service_role;
+grant all on all tables in schema public to service_role;
+
 -- Create private storage bucket for shared files (videos, photos, PDFs, docs)
 insert into storage.buckets (id, name, public)
 values ('ninety7-files', 'ninety7-files', false)
