@@ -19,7 +19,16 @@ export async function POST(
   }
 
   const store = getStore();
+  const targetUser = await store.getUserById(id);
   const revokedDeviceIds = await store.revokeUser(id);
+
+  await store.addAuditLog({
+    actorUserId: auth.session.user.id,
+    actorName: auth.session.user.name,
+    action: "staff_removed",
+    targetLabel: targetUser?.name || id,
+    details: `Kicked ${revokedDeviceIds.length} device(s)`,
+  });
 
   for (const deviceId of revokedDeviceIds) {
     publishRealtime({ type: "device:revoked", deviceId, userId: id });

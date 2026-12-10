@@ -11,6 +11,7 @@ export async function POST(req: Request) {
     name?: string;
     description?: string;
     memberIds?: string[];
+    autoExpireDays?: number | null;
   };
 
   const name = (body.name || "").trim();
@@ -24,6 +25,15 @@ export async function POST(req: Request) {
     description: (body.description || "").trim(),
     createdBy: auth.session.user.id,
     memberIds: Array.isArray(body.memberIds) ? body.memberIds.map(String) : [],
+    autoExpireDays: body.autoExpireDays ?? null,
+  });
+
+  await store.addAuditLog({
+    actorUserId: auth.session.user.id,
+    actorName: auth.session.user.name,
+    action: "room_created",
+    targetLabel: `#${room.name}`,
+    details: room.autoExpireDays ? `Auto-expire ${room.autoExpireDays}d` : "Permanent",
   });
 
   publishRealtime({ type: "workspace:updated" });

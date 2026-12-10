@@ -4,7 +4,7 @@ const nextConfig: NextConfig = {
   images: {
     unoptimized: true,
   },
-  serverExternalPackages: ["node:sqlite"],
+  serverExternalPackages: ["node:sqlite", "web-push"],
 };
 
 export default nextConfig;

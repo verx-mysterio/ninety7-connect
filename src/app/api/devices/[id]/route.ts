@@ -43,6 +43,14 @@ export async function DELETE(
     return NextResponse.json({ error: "Device not found." }, { status: 404 });
   }
 
+  await store.addAuditLog({
+    actorUserId: user.id,
+    actorName: user.name,
+    action: "device_kicked",
+    targetLabel: id,
+    details: `Revoked device for user ${res.userId}`,
+  });
+
   publishRealtime({ type: "device:revoked", deviceId: id, userId: res.userId });
   publishRealtime({ type: "workspace:updated" });
 

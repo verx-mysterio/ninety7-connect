@@ -34,6 +34,14 @@ export async function PATCH(
     return NextResponse.json({ error: "Staff member or role not found." }, { status: 404 });
   }
 
+  await store.addAuditLog({
+    actorUserId: auth.session.user.id,
+    actorName: auth.session.user.name,
+    action: "role_changed",
+    targetLabel: updated.name,
+    details: `Assigned role: ${updated.roleName}`,
+  });
+
   publishRealtime({ type: "workspace:updated" });
   return NextResponse.json({ user: updated });
 }

@@ -11,15 +11,20 @@ export async function PATCH(
   if ("error" in auth) return auth.error;
 
   const { id } = await context.params;
-  const body = (await req.json()) as { memberIds?: string[] };
-  if (!Array.isArray(body.memberIds)) {
-    return NextResponse.json({ error: "memberIds array is required." }, { status: 400 });
-  }
+  const body = (await req.json()) as {
+    memberIds?: string[];
+    autoExpireDays?: number | null;
+  };
 
   const store = getStore();
-  await store.setRoomMembers(id, body.memberIds.map(String));
-  publishRealtime({ type: "workspace:updated" });
+  if (Array.isArray(body.memberIds)) {
+    await store.setRoomMembers(id, body.memberIds.map(String));
+  }
+  if (body.autoExpireDays !== undefined) {
+    await store.setRoomAutoExpire(id, body.autoExpireDays);
+  }
 
+  publishRealtime({ type: "workspace:updated" });
   return NextResponse.json({ ok: true });
 }
 
@@ -36,6 +41,14 @@ export async function DELETE(
   if (!deleted) {
     return NextResponse.json({ error: "Room not found." }, { status: 404 });
   }
+
+  await store.addAuditLog({
+    actorUserId: auth.session.user.id,
+    actorName: auth.session.user.name,
+    action: "room_deleted",
+    targetLabel: id,
+    details: "Deleted room and all its messages/files",
+  });
 
   publishRealtime({ type: "workspace:updated" });
   return NextResponse.json({ ok: true, deletedRoomId: id });

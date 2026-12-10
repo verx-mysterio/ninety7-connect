@@ -1,15 +1,20 @@
 "use client";
 
 import {
+  Activity,
   Ban,
   Check,
+  Clock,
   Copy,
+  HardDrive,
   Hash,
   KeyRound,
   Lock,
+  Pin,
   Plus,
   QrCode,
   ShieldAlert,
+  Sparkles,
   Trash2,
   UserPlus,
   Users,
@@ -21,7 +26,16 @@ import {
   DEFAULT_STAFF_PERMISSIONS,
   type PermissionKey,
 } from "@/lib/permissions";
-import type { CustomRole, Invite, Role, Room, StaffWithDevices } from "@/lib/types";
+import type {
+  AuditLogEntry,
+  CustomRole,
+  Invite,
+  Role,
+  Room,
+  ScopeType,
+  StaffWithDevices,
+} from "@/lib/types";
+import { formatBytes } from "@/lib/utils";
 import { QrCodeBox } from "./QrCodeBox";
 
 interface AdminPanelProps {
@@ -34,7 +48,18 @@ interface AdminPanelProps {
   onNotify?: (msg: string) => void;
 }
 
-type AdminTab = "invites" | "staff" | "rooms" | "roles";
+type AdminTab = "invites" | "staff" | "rooms" | "roles" | "storage_audit";
+
+interface LargestFileEntry {
+  id: string;
+  fileName: string;
+  fileSize: number;
+  scopeType: ScopeType;
+  scopeId: string;
+  senderName: string;
+  createdAt: string;
+  pinnedAt: string | null;
+}
 
 export function AdminPanel({
   open,
@@ -55,6 +80,7 @@ export function AdminPanel({
     ...(can("manage_staff") || can("manage_roles") ? (["staff"] as AdminTab[]) : []),
     ...(can("create_rooms") ? (["rooms"] as AdminTab[]) : []),
     ...(can("manage_roles") ? (["roles"] as AdminTab[]) : []),
+    ...(can("manage_staff") || can("create_rooms") ? (["storage_audit"] as AdminTab[]) : []),
   ];
 
   const [tab, setTab] = useState<AdminTab>("invites");
@@ -62,6 +88,9 @@ export function AdminPanel({
   const [rooms, setRooms] = useState<Array<Room & { memberIds: string[] }>>([]);
   const [invites, setInvites] = useState<Invite[]>([]);
   const [roles, setRoles] = useState<CustomRole[]>([]);
+  const [largestFiles, setLargestFiles] = useState<LargestFileEntry[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
+  const [cleaningUp, setCleaningUp] = useState(false);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -77,6 +106,7 @@ export function AdminPanel({
   // Create room state
   const [roomName, setRoomName] = useState("");
   const [roomDesc, setRoomDesc] = useState("");
+  const [roomExpireDays, setRoomExpireDays] = useState<string>("");
   const [editingRoomId, setEditingRoomId] = useState<string | null>(null);
   const [editingRoomMembers, setEditingRoomMembers] = useState<string[]>([]);
 
@@ -106,11 +136,15 @@ export function AdminPanel({
           rooms: Array<Room & { memberIds: string[] }>;
           invites: Invite[];
           roles: CustomRole[];
+          largestFiles?: LargestFileEntry[];
+          auditLogs?: AuditLogEntry[];
         };
         setStaff(data.staff);
         setRooms(data.rooms);
         setInvites(data.invites);
         setRoles(data.roles || []);
+        setLargestFiles(data.largestFiles || []);
+        setAuditLogs(data.auditLogs || []);
       }
     } finally {
       setLoading(false);
@@ -207,6 +241,7 @@ export function AdminPanel({
   const handleCreateRoom = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!roomName.trim()) return;
+    const autoExpireDays = roomExpireDays ? Number(roomExpireDays) : null;
     const res = await fetch("/api/admin/rooms", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -214,14 +249,61 @@ export function AdminPanel({
         name: roomName,
         description: roomDesc,
         memberIds: activeStaff.map((s) => s.id),
+        autoExpireDays,
       }),
     });
     if (res.ok) {
       setRoomName("");
       setRoomDesc("");
+      setRoomExpireDays("");
       onNotify?.("Office room created");
       await loadOverview();
       onWorkspaceChanged();
+    }
+  };
+
+  const handleUpdateRoomExpire = async (roomId: string, autoExpireDays: number | null) => {
+    const res = await fetch(`/api/admin/rooms/${roomId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ autoExpireDays }),
+    });
+    if (res.ok) {
+      onNotify?.(
+        autoExpireDays
+          ? `Room auto-expire set to ${autoExpireDays} days`
+          : "Room auto-expire disabled"
+      );
+      await loadOverview();
+      onWorkspaceChanged();
+    }
+  };
+
+  const handleRunCleanup = async () => {
+    setCleaningUp(true);
+    try {
+      const res = await fetch("/api/admin/cleanup", { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        onNotify?.(`Cleanup complete · removed ${data.removedCount ?? 0} expired item(s)`);
+        await loadOverview();
+        onWorkspaceChanged();
+      }
+    } finally {
+      setCleaningUp(false);
+    }
+  };
+
+  const handleDeleteLargeFile = async (itemId: string, fileName: string) => {
+    if (!window.confirm(`Delete "${fileName}" to free workspace storage?`)) return;
+    const res = await fetch(`/api/items/${itemId}`, { method: "DELETE" });
+    if (res.ok) {
+      onNotify?.(`Deleted ${fileName}`);
+      await loadOverview();
+      onWorkspaceChanged();
+    } else {
+      const err = await res.json().catch(() => ({}));
+      setErrorMsg(err.error || "Failed to delete file");
     }
   };
 
@@ -424,6 +506,20 @@ export function AdminPanel({
             >
               <KeyRound className="h-4 w-4" />
               Roles & Permissions ({roles.length})
+            </button>
+          )}
+          {(can("manage_staff") || can("create_rooms")) && (
+            <button
+              type="button"
+              onClick={() => setTab("storage_audit")}
+              className={`inline-flex items-center gap-2 border-b-2 px-4 py-3 text-xs font-semibold transition ${
+                tab === "storage_audit"
+                  ? "border-indigo-600 text-indigo-600 dark:border-indigo-400 dark:text-indigo-400"
+                  : "border-transparent text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200"
+              }`}
+            >
+              <HardDrive className="h-4 w-4" />
+              Storage & Audit ({largestFiles.length})
             </button>
           )}
         </div>
@@ -820,6 +916,21 @@ export function AdminPanel({
                     className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
                   />
                 </div>
+                <div className="w-full sm:w-36">
+                  <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                    Auto-Expire
+                  </label>
+                  <select
+                    value={roomExpireDays}
+                    onChange={(e) => setRoomExpireDays(e.target.value)}
+                    className="w-full rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-xs dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  >
+                    <option value="">Never</option>
+                    <option value="7">After 7 days</option>
+                    <option value="14">After 14 days</option>
+                    <option value="30">After 30 days</option>
+                  </select>
+                </div>
                 <button
                   type="submit"
                   className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
@@ -851,7 +962,23 @@ export function AdminPanel({
                             {room.description || "Office room"} · {room.memberIds.length} member(s)
                           </div>
                         </div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <select
+                            value={room.autoExpireDays ? String(room.autoExpireDays) : ""}
+                            onChange={(e) =>
+                              handleUpdateRoomExpire(
+                                room.id,
+                                e.target.value ? Number(e.target.value) : null
+                              )
+                            }
+                            title="Room auto-expire timer (pinned messages are kept)"
+                            className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+                          >
+                            <option value="">Auto-expire: Off</option>
+                            <option value="7">Expire: 7d</option>
+                            <option value="14">Expire: 14d</option>
+                            <option value="30">Expire: 30d</option>
+                          </select>
                           <button
                             type="button"
                             onClick={() => {
@@ -1171,6 +1298,117 @@ export function AdminPanel({
                     </div>
                   );
                 })}
+              </div>
+            </div>
+          )}
+
+          {tab === "storage_audit" && (
+            <div className="space-y-6">
+              {/* Storage Cleanup Card */}
+              <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-800/40">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-white">
+                      <HardDrive className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                      Smart Storage Cleanup & Largest Files
+                    </div>
+                    <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                      Pinned circulars are protected from room auto-expiry. Clean up heavy files to keep free storage healthy.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={cleaningUp}
+                    onClick={handleRunCleanup}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#00a884] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#008f6f] disabled:opacity-50"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    {cleaningUp ? "Running..." : "Run Auto-Expire Cleanup"}
+                  </button>
+                </div>
+
+                <div className="mt-4 space-y-2">
+                  {largestFiles.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-slate-200 bg-white px-4 py-6 text-center text-xs text-slate-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400">
+                      No uploaded files found in the workspace yet.
+                    </div>
+                  ) : (
+                    largestFiles.map((file) => (
+                      <div
+                        key={file.id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 dark:border-slate-800 dark:bg-slate-900"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <span className="truncate text-xs font-semibold text-slate-900 dark:text-white">
+                              {file.fileName}
+                            </span>
+                            {file.pinnedAt && (
+                              <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-700 dark:bg-amber-950/60 dark:text-amber-300">
+                                <Pin className="h-2.5 w-2.5" />
+                                Pinned
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                            {formatBytes(file.fileSize)} · By {file.senderName} ·{" "}
+                            {new Date(file.createdAt).toLocaleDateString()}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteLargeFile(file.id, file.fileName)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] font-semibold text-rose-700 hover:bg-rose-100 dark:border-rose-900/50 dark:bg-rose-950/50 dark:text-rose-300"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          Delete
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+
+              {/* Admin Audit Log Timeline */}
+              <div className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+                <div className="mb-3 flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-white">
+                  <Activity className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+                  Admin Security & Activity Audit Log
+                </div>
+                {auditLogs.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-slate-200 px-4 py-6 text-center text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                    No audit events recorded yet. Invites, role changes, cleanups, and deletions appear here.
+                  </div>
+                ) : (
+                  <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
+                    {auditLogs.map((log) => (
+                      <div
+                        key={log.id}
+                        className="flex flex-wrap items-start justify-between gap-2 rounded-xl border border-slate-100 bg-slate-50/70 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-950/60"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="rounded-md bg-indigo-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300">
+                              {log.action}
+                            </span>
+                            <span className="font-semibold text-slate-800 dark:text-slate-100">
+                              {log.actorName}
+                            </span>
+                          </div>
+                          {log.details && (
+                            <p className="mt-1 text-[11px] text-slate-600 dark:text-slate-400">
+                              {log.details}
+                            </p>
+                          )}
+                        </div>
+                        <span className="inline-flex shrink-0 items-center gap-1 text-[10px] text-slate-400">
+                          <Clock className="h-3 w-3" />
+                          {new Date(log.createdAt).toLocaleString()}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           )}

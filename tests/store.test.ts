@@ -332,4 +332,127 @@ describe("Ninety7 Connect LocalStore & Auth Lifecycle", () => {
     const userWithoutPin = await store.getUserById(setup.user.id);
     expect(userWithoutPin?.hasPin).toBe(false);
   });
+
+  it("handles pinning, forwarding ref-counting, seen/download receipts, unread counts, auto-expire cleanup, and audit logs", async () => {
+    expect(classifyItemType("audio/webm", "voice-note.webm")).toBe("audio");
+
+    const setup = await store.setupWorkspace({
+      schoolName: "Ninety7 Academy",
+      adminName: "Principal",
+      adminTitle: "Admin",
+      deviceLabel: "Office PC",
+      platform: "Windows PC",
+    });
+
+    const invite = await store.createInvite({
+      kind: "join_user",
+      label: "Teacher Join",
+      role: "staff",
+      roomIds: [setup.rooms[0].id],
+      maxUses: 1,
+      expiresInHours: 24,
+      createdBy: setup.user.id,
+    });
+    const joined = await store.redeemInvite({
+      code: invite.code,
+      name: "Meera Joshi",
+      title: "Teacher",
+      deviceLabel: "Meera Phone",
+      platform: "Android",
+    });
+    expect(joined.ok).toBe(true);
+    if (!joined.ok) return;
+
+    const roomA = setup.rooms[0];
+    const roomB = setup.rooms[1];
+
+    // Admin uploads file in roomA
+    const upload = await store.createUploadTarget({
+      fileName: "circular.pdf",
+      mimeType: "application/pdf",
+      scopeType: "room",
+      scopeId: roomA.id,
+    });
+    await store.writeFileBytes(upload.storageKey, Buffer.from("%PDF-1.4 test"));
+    const original = await store.createItem({
+      scopeType: "room",
+      scopeId: roomA.id,
+      senderUserId: setup.user.id,
+      senderDeviceId: setup.device.id,
+      itemType: "pdf",
+      textContent: "@all Please check circular",
+      fileName: "circular.pdf",
+      fileSize: 13,
+      mimeType: "application/pdf",
+      storageKey: upload.storageKey,
+    });
+
+    // Pin original item
+    const pinRes = await store.toggleItemPin(original.id, setup.user.id);
+    expect(pinRes?.pinnedAt).toBeTruthy();
+
+    // Unread count for Meera before reading roomA
+    const unreadBefore = await store.getUnreadCounts(joined.user.id, "staff");
+    expect(unreadBefore[`room:${roomA.id}`]).toBe(1);
+
+    // Meera marks channel read & sees + downloads original
+    await store.markChannelRead(joined.user.id, "room", roomA.id);
+    await store.markItemsSeen([original.id], joined.user.id);
+    await store.markItemDownloaded(original.id, joined.user.id);
+    const unreadAfter = await store.getUnreadCounts(joined.user.id, "staff");
+    expect(unreadAfter[`room:${roomA.id}`] || 0).toBe(0);
+
+    // Reply item
+    const replyItem = await store.createItem({
+      scopeType: "room",
+      scopeId: roomA.id,
+      senderUserId: joined.user.id,
+      senderDeviceId: joined.device.id,
+      itemType: "text",
+      textContent: "Received!",
+      replyToItemId: original.id,
+    });
+
+    const roomAItems = await store.listItems({
+      scopeType: "room",
+      scopeId: roomA.id,
+    });
+    const hydratedOriginal = roomAItems.find((i) => i.id === original.id)!;
+    expect(hydratedOriginal.senderRole).toBe("admin");
+    expect(hydratedOriginal.pinnedAt).toBeTruthy();
+    expect(hydratedOriginal.receipts.length).toBe(1);
+    expect(hydratedOriginal.receipts[0].userName).toBe("Meera Joshi");
+    expect(hydratedOriginal.receipts[0].downloadedAt).toBeTruthy();
+    expect(roomAItems.find((i) => i.id === replyItem.id)?.replyTo?.id).toBe(original.id);
+
+    // Forward original to roomB without duplicating storageKey
+    const forwarded = await store.forwardItem({
+      itemId: original.id,
+      targetScopeType: "room",
+      targetScopeId: roomB.id,
+      senderUserId: setup.user.id,
+      senderDeviceId: setup.device.id,
+    });
+    expect(forwarded?.storageKey).toBe(upload.storageKey);
+    expect(await store.countStorageKeyRefs(upload.storageKey)).toBe(2);
+
+    // Delete original -> blob stays because forwarded still references storageKey
+    await store.deleteItem(original.id);
+    expect(await store.countStorageKeyRefs(upload.storageKey)).toBe(1);
+
+    // Set roomB auto-expire & verify cleanup + audit logs
+    await store.setRoomAutoExpire(roomB.id, 7);
+    const cleaned = await store.runAutoExpireCleanup();
+    expect(cleaned).toBe(0); // recent item not expired
+
+    await store.addAuditLog({
+      actorUserId: setup.user.id,
+      actorName: setup.user.name,
+      action: "test:action",
+      targetLabel: "room",
+      details: "Verified audit",
+    });
+    const logs = await store.listAuditLogs(10);
+    expect(logs.some((l) => l.action === "test:action" && l.details === "Verified audit")).toBe(true);
+  });
 });

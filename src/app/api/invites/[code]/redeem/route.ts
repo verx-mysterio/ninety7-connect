@@ -31,6 +31,14 @@ export async function POST(
       return NextResponse.json({ error: res.error }, { status: 400 });
     }
 
+    await store.addAuditLog({
+      actorUserId: res.user.id,
+      actorName: res.user.name,
+      action: "device_joined",
+      targetLabel: res.device.label,
+      details: `Joined via invite (${code}) on ${res.device.platform}`,
+    });
+
     publishRealtime({ type: "workspace:updated" });
 
     const response = NextResponse.json({

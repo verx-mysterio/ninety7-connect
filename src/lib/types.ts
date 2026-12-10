@@ -3,7 +3,7 @@ import type { PermissionKey } from "./permissions";
 export type Role = "admin" | "staff";
 export type UserStatus = "active" | "revoked";
 export type ScopeType = "personal" | "room" | "dm";
-export type ItemType = "text" | "image" | "video" | "pdf" | "file";
+export type ItemType = "text" | "image" | "video" | "audio" | "pdf" | "file";
 export type InviteKind = "join_user" | "link_device";
 
 export interface CustomRole {
@@ -52,6 +52,7 @@ export interface Room {
   slug: string;
   description: string;
   isDefault: boolean;
+  autoExpireDays: number | null;
   createdBy: string;
   createdAt: string;
 }
@@ -80,6 +81,20 @@ export interface ItemReactionSummary {
   userNames: string[];
 }
 
+export interface ItemReceipt {
+  userId: string;
+  userName: string;
+  seenAt: string;
+  downloadedAt: string | null;
+}
+
+export interface ReplyPreview {
+  id: string;
+  senderName: string;
+  itemType: ItemType;
+  preview: string;
+}
+
 export interface Item {
   id: string;
   scopeType: ScopeType;
@@ -92,14 +107,22 @@ export interface Item {
   fileSize: number | null;
   mimeType: string | null;
   storageKey: string | null;
+  pinnedAt: string | null;
+  pinnedBy: string | null;
+  replyToItemId: string | null;
+  forwardedFromName: string | null;
   createdAt: string;
 }
 
 export interface ItemWithSender extends Item {
   senderName: string;
   senderTitle: string;
+  senderRole: Role;
+  senderRoleName: string;
   senderDeviceLabel: string | null;
   reactions: ItemReactionSummary[];
+  receipts: ItemReceipt[];
+  replyTo: ReplyPreview | null;
 }
 
 export interface StorageUsage {
@@ -107,6 +130,26 @@ export interface StorageUsage {
   quotaBytes: number;
   remainingBytes: number;
   remainingPercent: number;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  actorUserId: string | null;
+  actorName: string;
+  action: string;
+  targetLabel: string;
+  details: string;
+  createdAt: string;
+}
+
+export interface PushSubscriptionRecord {
+  id: string;
+  userId: string;
+  deviceId: string;
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  createdAt: string;
 }
 
 export interface StaffWithDevices extends User {
@@ -126,6 +169,8 @@ export interface BootstrapPayload {
   revoked?: boolean;
   storageMode: "local" | "supabase";
   storageUsage: StorageUsage | null;
+  vapidPublicKey: string | null;
+  unreadCounts: Record<string, number>;
   workspace: Workspace | null;
   user: User | null;
   device: Device | null;
@@ -143,6 +188,14 @@ export type RealtimeEvent =
       scopeType: ScopeType;
       scopeId: string;
       reactions: ItemReactionSummary[];
+    }
+  | {
+      type: "item:pinned";
+      itemId: string;
+      scopeType: ScopeType;
+      scopeId: string;
+      pinnedAt: string | null;
+      pinnedBy: string | null;
     }
   | { type: "item:deleted"; itemId: string; scopeType: ScopeType; scopeId: string }
   | { type: "device:revoked"; deviceId: string; userId: string }

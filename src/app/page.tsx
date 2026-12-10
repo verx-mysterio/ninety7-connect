@@ -3,7 +3,7 @@
 import { AlertTriangle, ArrowRight, KeyRound, Lock, RefreshCw, School, ShieldCheck } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
-import { PinLockScreen, getLocalPinKey } from "@/components/PinModal";
+import { PinLockScreen, getLocalPinKey, getPinIdleMinutesKey } from "@/components/PinModal";
 import { WorkspaceApp } from "@/components/WorkspaceApp";
 import type { BootstrapPayload } from "@/lib/types";
 
@@ -76,6 +76,41 @@ export default function HomePage() {
   useEffect(() => {
     loadBootstrap();
   }, [loadBootstrap]);
+
+  // Auto-lock after configured idle minutes
+  useEffect(() => {
+    const userId = bootstrap?.user?.id;
+    const hasPin = bootstrap?.user?.hasPin;
+    if (!bootstrap?.authenticated || !userId || !hasPin || !pinUnlocked) return;
+
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const resetTimer = () => {
+      if (timer) clearTimeout(timer);
+      const mins = Number(localStorage.getItem(getPinIdleMinutesKey(userId)) || "0");
+      if (!mins || mins <= 0) return;
+      timer = setTimeout(() => {
+        sessionStorage.removeItem(`n97_pin_unlocked_${userId}`);
+        setPinUnlocked(false);
+      }, mins * 60_000);
+    };
+
+    resetTimer();
+    const events: Array<keyof WindowEventMap> = [
+      "pointerdown",
+      "keydown",
+      "touchstart",
+      "scroll",
+    ];
+    events.forEach((ev) => window.addEventListener(ev, resetTimer, { passive: true }));
+    window.addEventListener("n97-pin-idle-updated", resetTimer);
+
+    return () => {
+      if (timer) clearTimeout(timer);
+      events.forEach((ev) => window.removeEventListener(ev, resetTimer));
+      window.removeEventListener("n97-pin-idle-updated", resetTimer);
+    };
+  }, [bootstrap?.authenticated, bootstrap?.user?.hasPin, bootstrap?.user?.id, pinUnlocked]);
 
   const handleSetup = async (e: React.FormEvent) => {
     e.preventDefault();

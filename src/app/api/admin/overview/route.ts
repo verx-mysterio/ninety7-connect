@@ -9,12 +9,14 @@ export async function GET(req: Request) {
   if ("error" in auth) return auth.error;
 
   const store = getStore();
-  const [staff, rooms, invites, roles] = await Promise.all([
+  const [staff, rooms, invites, roles, largestFiles, auditLogs] = await Promise.all([
     store.listAllStaffWithDevices(),
     store.listAllRooms(),
     store.listInvites(),
     store.listRoles(),
+    store.listLargestFiles(30),
+    store.listAuditLogs(60),
   ]);
 
-  return NextResponse.json({ staff, rooms, invites, roles });
+  return NextResponse.json({ staff, rooms, invites, roles, largestFiles, auditLogs });
 }

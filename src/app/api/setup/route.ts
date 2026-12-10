@@ -31,6 +31,14 @@ export async function POST(req: Request) {
       platform,
     });
 
+    await store.addAuditLog({
+      actorUserId: result.user.id,
+      actorName: result.user.name,
+      action: "workspace:setup",
+      targetLabel: result.workspace.schoolName,
+      details: `Initialized school workspace with ${result.rooms.length} starter rooms`,
+    });
+
     const res = NextResponse.json({
       workspace: result.workspace,
       user: result.user,

@@ -30,7 +30,17 @@ export async function DELETE(
 
   const deleted = await store.deleteItem(id);
   if (deleted?.storageKey) {
-    await store.deleteStoredFile(deleted.storageKey);
+    const refs = await store.countStorageKeyRefs(deleted.storageKey);
+    if (refs === 0) {
+      await store.deleteStoredFile(deleted.storageKey);
+    }
+    await store.addAuditLog({
+      actorUserId: user.id,
+      actorName: user.name,
+      action: "file_deleted",
+      targetLabel: deleted.fileName || "Shared file",
+      details: `Removed from ${existing.scopeType}`,
+    });
   }
 
   publishRealtime({

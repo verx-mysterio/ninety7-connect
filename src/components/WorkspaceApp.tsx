@@ -4,16 +4,24 @@ import {
   ArrowLeft,
   Bell,
   BellOff,
+  Camera,
   Check,
+  CheckSquare,
+  ChevronDown,
+  ChevronUp,
   ClipboardPaste,
   Copy,
+  Crown,
   Download,
   ExternalLink,
   Eye,
   File as FileIcon,
+  FileArchive,
   FileText,
   Film,
   Flame,
+  FolderUp,
+  Forward,
   HardDrive,
   Hash,
   Image as ImageIcon,
@@ -22,18 +30,23 @@ import {
   Lock,
   MessageSquare,
   MessageSquarePlus,
+  Mic,
   Moon,
   Paperclip,
+  Pin,
   QrCode,
   RefreshCw,
+  Reply,
   Search,
   Send,
   Shield,
+  Square,
   Sun,
   Trash2,
   UploadCloud,
   User as UserIcon,
   UserPlus,
+  Volume2,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -48,11 +61,13 @@ import type {
 } from "@/lib/types";
 import { canonicalDmScopeId, extractUrls, formatBytes } from "@/lib/utils";
 import { AdminPanel } from "./AdminPanel";
+import { ForwardModal } from "./ForwardModal";
 import { InviteView } from "./InviteView";
 import { LinkDeviceModal } from "./LinkDeviceModal";
 import { PinSettingsModal } from "./PinModal";
 import { PreviewModal } from "./PreviewModal";
 import { ProfileView } from "./ProfileView";
+import { ScanToPdfModal } from "./ScanToPdfModal";
 
 interface WorkspaceAppProps {
   bootstrap: BootstrapPayload;
@@ -93,6 +108,40 @@ function avatarColorFor(id: string): string {
     hash = (hash * 31 + id.charCodeAt(i)) >>> 0;
   }
   return AVATAR_COLORS[hash % AVATAR_COLORS.length];
+}
+
+function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
+  const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+  const rawData = atob(base64);
+  const outputArray = new Uint8Array(new ArrayBuffer(rawData.length));
+  for (let i = 0; i < rawData.length; ++i) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
+function renderMentionText(text: string, myName: string) {
+  const parts = text.split(/(@all|@[A-Za-z0-9_.\- ]{2,24})/g);
+  return parts.map((part, idx) => {
+    if (!part.startsWith("@") || part.length < 2) {
+      return <span key={idx}>{part}</span>;
+    }
+    const lower = part.slice(1).trim().toLowerCase();
+    const isMe = lower === "all" || lower === myName.toLowerCase();
+    return (
+      <span
+        key={idx}
+        className={`rounded px-1 py-0.2 font-semibold ${
+          isMe
+            ? "bg-amber-400/35 text-amber-950 ring-1 ring-amber-500/40 dark:bg-amber-400/25 dark:text-amber-200"
+            : "bg-sky-500/15 text-sky-700 dark:bg-sky-400/20 dark:text-sky-300"
+        }`}
+      >
+        {part}
+      </span>
+    );
+  });
 }
 
 export function WorkspaceApp({
@@ -159,16 +208,57 @@ export function WorkspaceApp({
   const [devicesModalOpen, setDevicesModalOpen] = useState(false);
   const [adminModalOpen, setAdminModalOpen] = useState(false);
   const [pinModalOpen, setPinModalOpen] = useState(false);
+  const [scanModalOpen, setScanModalOpen] = useState(false);
+  const [forwardingItem, setForwardingItem] = useState<ItemWithSender | null>(null);
+  const [replyingTo, setReplyingTo] = useState<ItemWithSender | null>(null);
+  const [expandedReceiptsId, setExpandedReceiptsId] = useState<string | null>(null);
+  const [pinnedBannerOpen, setPinnedBannerOpen] = useState(true);
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [zipping, setZipping] = useState(false);
+  const [unreadMap, setUnreadMap] = useState<Record<string, number>>(
+    bootstrap.unreadCounts || {}
+  );
+  const [recordingVoice, setRecordingVoice] = useState(false);
+  const [voiceSeconds, setVoiceSeconds] = useState(0);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const voiceChunksRef = useRef<Blob[]>([]);
+  const voiceTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const voiceCancelRef = useRef(false);
   const [sseConnected, setSseConnected] = useState(false);
 
   const [alertsEnabled, setAlertsEnabled] = useState(false);
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
   const channelRef = useRef(channel);
   channelRef.current = channel;
   const alertsRef = useRef(alertsEnabled);
   alertsRef.current = alertsEnabled;
+
+  useEffect(() => {
+    if (bootstrap.unreadCounts) {
+      setUnreadMap(bootstrap.unreadCounts);
+    }
+  }, [bootstrap.unreadCounts]);
+
+  useEffect(() => {
+    if (folderInputRef.current) {
+      folderInputRef.current.setAttribute("webkitdirectory", "");
+      folderInputRef.current.setAttribute("directory", "");
+    }
+  }, [navTab, mobileChatOpen]);
+
+  useEffect(() => {
+    return () => {
+      if (voiceTimerRef.current) clearInterval(voiceTimerRef.current);
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+        voiceCancelRef.current = true;
+        mediaRecorderRef.current.stop();
+      }
+    };
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -242,6 +332,13 @@ export function WorkspaceApp({
         if (res.ok) {
           const data = (await res.json()) as { items: ItemWithSender[] };
           setItems(data.items);
+          setUnreadMap((prev) => {
+            const key = `${target.scopeType}:${target.scopeId}`;
+            if (!prev[key]) return prev;
+            const next = { ...prev };
+            delete next[key];
+            return next;
+          });
         }
       } finally {
         if (!silent) setLoadingItems(false);
@@ -303,6 +400,9 @@ export function WorkspaceApp({
             setItems((prev) =>
               prev.some((i) => i.id === event.item.id) ? prev : [event.item, ...prev]
             );
+          } else if (event.item.senderUserId !== user.id) {
+            const k = `${event.item.scopeType}:${event.item.scopeId}`;
+            setUnreadMap((prev) => ({ ...prev, [k]: (prev[k] || 0) + 1 }));
           }
           if (
             alertsRef.current &&
@@ -317,6 +417,19 @@ export function WorkspaceApp({
               body,
               icon: "/icon-192.png",
             });
+          }
+          return;
+        }
+        if (event.type === "item:pinned") {
+          const cur = channelRef.current;
+          if (event.scopeType === cur.scopeType && event.scopeId === cur.scopeId) {
+            setItems((prev) =>
+              prev.map((i) =>
+                i.id === event.itemId
+                  ? { ...i, pinnedAt: event.pinnedAt, pinnedBy: event.pinnedBy }
+                  : i
+              )
+            );
           }
           return;
         }
@@ -494,6 +607,9 @@ export function WorkspaceApp({
     setNavTab("rooms");
     setMobileChatOpen(true);
     setErrorBanner(null);
+    setReplyingTo(null);
+    setSelectMode(false);
+    setSelectedIds([]);
   };
 
   const handleSendText = async () => {
@@ -509,6 +625,7 @@ export function WorkspaceApp({
           scopeType: channel.scopeType,
           scopeId: channel.scopeId,
           textContent: trimmed,
+          replyToItemId: replyingTo?.id,
         }),
       });
       if (res.status === 401) {
@@ -524,6 +641,7 @@ export function WorkspaceApp({
       }
       const data = (await res.json()) as { item: ItemWithSender };
       setComposerText("");
+      setReplyingTo(null);
       setItems((prev) => (prev.some((i) => i.id === data.item.id) ? prev : [data.item, ...prev]));
       scrollToBottom(true);
     } catch (err) {
@@ -630,11 +748,145 @@ export function WorkspaceApp({
     const res = await fetch(`/api/items/${itemId}`, { method: "DELETE" });
     if (res.ok) {
       setItems((prev) => prev.filter((i) => i.id !== itemId));
+      setSelectedIds((prev) => prev.filter((id) => id !== itemId));
       await onRefreshBootstrap();
       showToast("Deleted");
     } else {
       const err = await res.json().catch(() => ({}));
       setErrorBanner(err.error || "Could not delete item");
+    }
+  };
+
+  const handleTogglePin = async (itemId: string) => {
+    const res = await fetch(`/api/items/${itemId}/pin`, { method: "POST" });
+    if (res.ok) {
+      const data = (await res.json()) as { pinnedAt: string | null; pinnedBy: string | null };
+      setItems((prev) =>
+        prev.map((i) =>
+          i.id === itemId ? { ...i, pinnedAt: data.pinnedAt, pinnedBy: data.pinnedBy } : i
+        )
+      );
+      showToast(data.pinnedAt ? "Pinned to channel" : "Unpinned");
+    } else {
+      const err = await res.json().catch(() => ({}));
+      setErrorBanner(err.error || "Could not update pin");
+    }
+  };
+
+  const handleDownloadZip = async () => {
+    if (selectedIds.length === 0 || zipping) return;
+    setZipping(true);
+    try {
+      const res = await fetch("/api/files/zip", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ itemIds: selectedIds }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || "ZIP download failed");
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `ninety7-files-${Date.now()}.zip`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showToast(`Downloaded ZIP (${selectedIds.length} files)`);
+      setSelectMode(false);
+      setSelectedIds([]);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "ZIP failed");
+    } finally {
+      setZipping(false);
+    }
+  };
+
+  const startVoiceRecording = async () => {
+    if (recordingVoice || !canUploadFiles) return;
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      setErrorBanner("Voice recording is not supported in this browser.");
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const recorder = new MediaRecorder(stream);
+      voiceChunksRef.current = [];
+      voiceCancelRef.current = false;
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) voiceChunksRef.current.push(ev.data);
+      };
+      recorder.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop());
+        if (voiceTimerRef.current) {
+          clearInterval(voiceTimerRef.current);
+          voiceTimerRef.current = null;
+        }
+        setRecordingVoice(false);
+        const canceled = voiceCancelRef.current;
+        setVoiceSeconds(0);
+        if (canceled || voiceChunksRef.current.length === 0) return;
+        const mimeType = recorder.mimeType || "audio/webm";
+        const ext = mimeType.includes("mp4") ? "m4a" : mimeType.includes("ogg") ? "ogg" : "webm";
+        const blob = new Blob(voiceChunksRef.current, { type: mimeType });
+        const file = new File([blob], `voice-note-${Date.now()}.${ext}`, { type: mimeType });
+        await handleUploadFiles([file]);
+      };
+
+      mediaRecorderRef.current = recorder;
+      recorder.start();
+      setRecordingVoice(true);
+      setVoiceSeconds(0);
+      voiceTimerRef.current = setInterval(() => {
+        setVoiceSeconds((s) => s + 1);
+      }, 1000);
+    } catch {
+      setErrorBanner("Microphone permission denied.");
+    }
+  };
+
+  const stopVoiceRecording = (cancel = false) => {
+    voiceCancelRef.current = cancel;
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+      mediaRecorderRef.current.stop();
+    }
+  };
+
+  const subscribePushIfConfigured = async () => {
+    if (
+      !bootstrap.vapidPublicKey ||
+      typeof navigator === "undefined" ||
+      !("serviceWorker" in navigator) ||
+      !("PushManager" in window)
+    ) {
+      return;
+    }
+    try {
+      const reg = await navigator.serviceWorker.ready;
+      const existing = await reg.pushManager.getSubscription();
+      const sub =
+        existing ||
+        (await reg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(bootstrap.vapidPublicKey),
+        }));
+      const json = sub.toJSON();
+      if (json.endpoint && json.keys?.p256dh && json.keys?.auth) {
+        await fetch("/api/push/subscribe", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            endpoint: json.endpoint,
+            keys: { p256dh: json.keys.p256dh, auth: json.keys.auth },
+          }),
+        });
+      }
+    } catch {
+      // Fallback gracefully to in-app Notification API
     }
   };
 
@@ -644,11 +896,37 @@ export function WorkspaceApp({
       return;
     }
     if (Notification.permission === "granted") {
-      setAlertsEnabled((v) => !v);
+      const next = !alertsEnabled;
+      setAlertsEnabled(next);
+      if (next) {
+        await subscribePushIfConfigured();
+        showToast("Notifications enabled");
+      } else if ("serviceWorker" in navigator) {
+        try {
+          const reg = await navigator.serviceWorker.ready;
+          const sub = await reg.pushManager?.getSubscription();
+          if (sub) {
+            await fetch("/api/push/subscribe", {
+              method: "DELETE",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ endpoint: sub.endpoint }),
+            });
+            await sub.unsubscribe();
+          }
+        } catch {
+          // Ignore unsubscribe failure
+        }
+        showToast("Notifications muted");
+      }
       return;
     }
     const perm = await Notification.requestPermission();
-    setAlertsEnabled(perm === "granted");
+    const granted = perm === "granted";
+    setAlertsEnabled(granted);
+    if (granted) {
+      await subscribePushIfConfigured();
+      showToast("Notifications enabled");
+    }
   };
 
   const handleInstallPwa = async () => {
@@ -663,6 +941,7 @@ export function WorkspaceApp({
     { key: "text", label: "Text" },
     { key: "image", label: "Photos" },
     { key: "video", label: "Videos" },
+    { key: "audio", label: "Audio" },
     { key: "pdf", label: "PDFs" },
     { key: "file", label: "Files" },
   ];
@@ -672,6 +951,40 @@ export function WorkspaceApp({
   const remPct = storage?.remainingPercent ?? 100;
   const storageBarColor =
     remPct > 30 ? "bg-[#00a884]" : remPct > 10 ? "bg-amber-500" : "bg-rose-500";
+
+  const pinnedItems = useMemo(
+    () => orderedItems.filter((i) => Boolean(i.pinnedAt)),
+    [orderedItems]
+  );
+
+  const totalRoomsUnread = useMemo(
+    () =>
+      Object.entries(unreadMap)
+        .filter(([k]) => k.startsWith("room:") || k.startsWith("dm:"))
+        .reduce((acc, [, count]) => acc + (count || 0), 0),
+    [unreadMap]
+  );
+
+  const mentionMatch = composerText.match(/(?:^|\s)@([A-Za-z0-9_.\- ]*)$/);
+  const mentionSuggestions = useMemo(() => {
+    if (!mentionMatch) return [];
+    const query = mentionMatch[1].trim().toLowerCase();
+    const pool = [
+      { id: "all", label: "all", subtitle: "Notify everyone here" },
+      ...bootstrap.staff
+        .filter((s) => s.status === "active" && s.id !== user.id)
+        .map((s) => ({ id: s.id, label: s.name, subtitle: s.roleName })),
+    ];
+    return pool
+      .filter((entry) => entry.label.toLowerCase().includes(query))
+      .slice(0, 6);
+  }, [mentionMatch, bootstrap.staff, user.id]);
+
+  const insertMention = (label: string) => {
+    setComposerText((prev) =>
+      prev.replace(/(^|\s)@([A-Za-z0-9_.\- ]*)$/, `$1@${label} `)
+    );
+  };
 
   const navItems: Array<{
     key: NavTab;
@@ -764,6 +1077,20 @@ export function WorkspaceApp({
             )}
             <button
               type="button"
+              onClick={() => {
+                setSelectMode((v) => !v);
+                setSelectedIds([]);
+              }}
+              className={`rounded-full p-2 transition hover:bg-black/5 dark:hover:bg-white/10 ${
+                selectMode ? "bg-[#00a884]/15 text-[#00a884]" : "text-slate-600 dark:text-[#aebac1]"
+              }`}
+              title={selectMode ? "Exit multi-select" : "Select multiple files to ZIP"}
+              aria-label="Select multiple files"
+            >
+              <CheckSquare className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
               onClick={triggerRefresh}
               disabled={refreshing}
               className="rounded-full p-2 text-slate-600 transition hover:bg-black/5 dark:text-[#aebac1] dark:hover:bg-white/10"
@@ -850,6 +1177,92 @@ export function WorkspaceApp({
             </div>
           </div>
         )}
+
+        {/* Sticky Collapsible Pinned Circulars Banner */}
+        {pinnedItems.length > 0 && (
+          <div className="mt-2.5 rounded-xl border border-amber-200 bg-amber-50/90 px-3 py-2 text-xs dark:border-amber-800/60 dark:bg-amber-950/40">
+            <button
+              type="button"
+              onClick={() => setPinnedBannerOpen((v) => !v)}
+              className="flex w-full items-center justify-between gap-2 text-left font-semibold text-amber-900 dark:text-amber-200"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <Pin className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+                Pinned Circulars ({pinnedItems.length})
+              </span>
+              {pinnedBannerOpen ? (
+                <ChevronUp className="h-4 w-4 shrink-0" />
+              ) : (
+                <ChevronDown className="h-4 w-4 shrink-0" />
+              )}
+            </button>
+            {pinnedBannerOpen && (
+              <div className="mt-1.5 max-h-28 space-y-1 overflow-y-auto">
+                {pinnedItems.map((p) => (
+                  <div
+                    key={p.id}
+                    className="flex items-center justify-between gap-2 rounded-lg bg-white/80 px-2.5 py-1 dark:bg-[#111b21]/80"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        document
+                          .getElementById(`item-${p.id}`)
+                          ?.scrollIntoView({ behavior: "smooth", block: "center" });
+                      }}
+                      className="min-w-0 flex-1 truncate text-left text-[11px] font-medium text-slate-800 hover:text-amber-700 dark:text-slate-200 dark:hover:text-amber-300"
+                    >
+                      <span className="font-bold">{p.senderName}:</span>{" "}
+                      {p.fileName || p.textContent?.slice(0, 70) || "Pinned item"}
+                    </button>
+                    {(channel.scopeType === "personal" ||
+                      p.senderUserId === user.id ||
+                      hasPerm("delete_any_item") ||
+                      hasPerm("create_rooms")) && (
+                      <button
+                        type="button"
+                        onClick={() => handleTogglePin(p.id)}
+                        className="shrink-0 text-[10px] font-semibold text-amber-700 hover:underline dark:text-amber-300"
+                      >
+                        Unpin
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Multi-Select ZIP Download Bar */}
+        {selectMode && (
+          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs dark:border-emerald-900/60 dark:bg-emerald-950/50">
+            <span className="font-semibold text-emerald-900 dark:text-emerald-200">
+              {selectedIds.length} file(s) selected for ZIP
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={selectedIds.length === 0 || zipping}
+                onClick={handleDownloadZip}
+                className="inline-flex items-center gap-1 rounded-lg bg-[#00a884] px-3 py-1 font-semibold text-white hover:bg-[#008f6f] disabled:opacity-50"
+              >
+                <FileArchive className="h-3.5 w-3.5" />
+                {zipping ? "Building ZIP..." : "Download ZIP"}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectMode(false);
+                  setSelectedIds([]);
+                }}
+                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-medium text-slate-700 dark:border-slate-700 dark:bg-[#202c33] dark:text-slate-200"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
       </header>
 
       {/* Scrollable Chat Canvas with Pull-to-Refresh */}
@@ -914,41 +1327,134 @@ export function WorkspaceApp({
           <div className="mx-auto flex max-w-4xl flex-col gap-2.5">
             {orderedItems.map((item) => {
               const isMine = item.senderUserId === user.id;
+              const isSenderAdmin = item.senderRole === "admin";
               const canDelete =
                 hasPerm("delete_any_item") || (isMine && hasPerm("delete_own_items"));
+              const canPinItem =
+                channel.scopeType === "personal" ||
+                isMine ||
+                hasPerm("delete_any_item") ||
+                hasPerm("create_rooms");
               const urls = item.textContent ? extractUrls(item.textContent) : [];
               const fileUrl = `/api/files/${item.id}`;
               const downloadUrl = `/api/files/${item.id}?download=1`;
 
               const superFire = item.reactions?.find((r) => r.reaction === "super_fire");
               const hasSuperFired = Boolean(superFire?.userIds.includes(user.id));
+              const hasAnySuperFire = Boolean(superFire && superFire.count > 0);
+              const isSelected = selectedIds.includes(item.id);
+              const receiptsList = item.receipts || [];
+              const seenByNames = receiptsList.map((r) => r.userName);
+              const downloadedByNames = receiptsList
+                .filter((r) => Boolean(r.downloadedAt))
+                .map((r) => r.userName);
+              const seenCount = seenByNames.length;
+              const downloadedCount = downloadedByNames.length;
+              const receiptsExpanded = expandedReceiptsId === item.id;
+
+              const bubbleClass = isSenderAdmin
+                ? `gold-admin-bubble ${isMine ? "rounded-tr-sm" : "rounded-tl-sm"}`
+                : isMine
+                ? "rounded-tr-sm bg-[#d9fdd3] text-slate-900 dark:bg-[#005c4b] dark:text-white"
+                : "rounded-tl-sm bg-white text-slate-900 dark:bg-[#202c33] dark:text-slate-100";
 
               return (
                 <div
                   key={item.id}
+                  id={`item-${item.id}`}
                   className={`flex flex-col ${isMine ? "items-end" : "items-start"}`}
                 >
                   <div
-                    className={`group relative max-w-[88%] rounded-2xl px-3.5 py-2.5 shadow-xs sm:max-w-[74%] ${
-                      isMine
-                        ? "rounded-tr-sm bg-[#d9fdd3] text-slate-900 dark:bg-[#005c4b] dark:text-white"
-                        : "rounded-tl-sm bg-white text-slate-900 dark:bg-[#202c33] dark:text-slate-100"
+                    className={`group relative max-w-[88%] rounded-2xl px-3.5 py-2.5 shadow-xs sm:max-w-[74%] ${bubbleClass} ${
+                      hasAnySuperFire ? "super-fire-bubble" : ""
                     }`}
                   >
-                    <div className="mb-1 flex items-center justify-between gap-3 text-[11px]">
-                      <div className="flex min-w-0 items-center gap-1.5">
-                        {!isMine && (
-                          <span className="truncate font-bold text-[#008069] dark:text-[#53bdeb]">
-                            {item.senderName}
+                    <div className="mb-1 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                        {selectMode && Boolean(item.storageKey) && (
+                          <input
+                            type="checkbox"
+                            checked={isSelected}
+                            onChange={(e) => {
+                              if (e.target.checked) {
+                                setSelectedIds((prev) => [...prev, item.id]);
+                              } else {
+                                setSelectedIds((prev) => prev.filter((id) => id !== item.id));
+                              }
+                            }}
+                            className="h-3.5 w-3.5 accent-[#00a884]"
+                            aria-label={`Select ${item.fileName || "file"}`}
+                          />
+                        )}
+                        {isSenderAdmin ? (
+                          <span className="inline-flex items-center gap-1.5">
+                            <span className="aurora-name rounded-md bg-white/80 px-1.5 py-0.5 font-extrabold tracking-tight dark:bg-slate-950/85">
+                              {item.senderName}
+                            </span>
+                            <span className="inline-flex items-center gap-0.5 rounded-full bg-gradient-to-r from-amber-500 via-yellow-300 to-amber-600 px-2 py-0.5 text-[9.5px] font-black uppercase tracking-wider text-amber-950 shadow-xs ring-1 ring-amber-800/30">
+                              <Crown className="h-2.5 w-2.5" />
+                              Admin
+                            </span>
                           </span>
+                        ) : (
+                          !isMine && (
+                            <span className="truncate font-bold text-[#008069] dark:text-[#53bdeb]">
+                              {item.senderName}
+                            </span>
+                          )
                         )}
                         {item.senderDeviceLabel && (
-                          <span className="truncate text-[10px] opacity-60">
+                          <span className="truncate text-[10px] opacity-65">
                             {item.senderDeviceLabel}
+                          </span>
+                        )}
+                        {item.pinnedAt && (
+                          <span className="inline-flex items-center gap-0.5 rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[9.5px] font-bold text-amber-800 dark:text-amber-200">
+                            <Pin className="h-2.5 w-2.5" />
+                            Pinned
+                          </span>
+                        )}
+                        {item.forwardedFromName && (
+                          <span className="inline-flex items-center gap-0.5 text-[10px] italic opacity-75">
+                            <Forward className="h-2.5 w-2.5" />
+                            Forwarded ({item.forwardedFromName})
                           </span>
                         )}
                       </div>
                       <div className="flex items-center gap-1">
+                        {canSendText && (
+                          <button
+                            type="button"
+                            onClick={() => setReplyingTo(item)}
+                            className="rounded-md p-1 opacity-70 transition hover:bg-black/10 hover:opacity-100 dark:hover:bg-white/10"
+                            title="Reply / Quote"
+                            aria-label="Reply"
+                          >
+                            <Reply className="h-3 w-3" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setForwardingItem(item)}
+                          className="rounded-md p-1 opacity-70 transition hover:bg-black/10 hover:opacity-100 dark:hover:bg-white/10"
+                          title="Forward to another Room or Chat"
+                          aria-label="Forward"
+                        >
+                          <Forward className="h-3 w-3" />
+                        </button>
+                        {canPinItem && (
+                          <button
+                            type="button"
+                            onClick={() => handleTogglePin(item.id)}
+                            className={`rounded-md p-1 transition hover:bg-black/10 dark:hover:bg-white/10 ${
+                              item.pinnedAt ? "text-amber-600 opacity-100" : "opacity-70 hover:opacity-100"
+                            }`}
+                            title={item.pinnedAt ? "Unpin message" : "Pin important circular"}
+                            aria-label={item.pinnedAt ? "Unpin message" : "Pin message"}
+                          >
+                            <Pin className="h-3 w-3" />
+                          </button>
+                        )}
                         {item.textContent && (
                           <button
                             type="button"
@@ -979,6 +1485,23 @@ export function WorkspaceApp({
                         )}
                       </div>
                     </div>
+
+                    {item.replyTo && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          document
+                            .getElementById(`item-${item.replyTo!.id}`)
+                            ?.scrollIntoView({ behavior: "smooth", block: "center" });
+                        }}
+                        className="mb-1.5 block w-full rounded-lg border-l-4 border-[#00a884] bg-black/5 px-2.5 py-1.5 text-left text-[11px] hover:bg-black/10 dark:bg-black/25"
+                      >
+                        <div className="font-bold opacity-90">{item.replyTo.senderName}</div>
+                        <div className="truncate opacity-75">
+                          {item.replyTo.preview || "Attachment"}
+                        </div>
+                      </button>
+                    )}
 
                     {item.itemType === "image" && item.storageKey && (
                       <div className="mb-1.5">
@@ -1035,6 +1558,21 @@ export function WorkspaceApp({
                       </div>
                     )}
 
+                    {item.itemType === "audio" && item.storageKey && (
+                      <div className="mb-1.5 rounded-xl bg-black/5 p-2.5 dark:bg-black/25">
+                        <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px]">
+                          <span className="inline-flex items-center gap-1.5 font-semibold">
+                            <Volume2 className="h-3.5 w-3.5 text-[#00a884]" />
+                            {item.fileName || "Voice Note"}
+                          </span>
+                          <a href={downloadUrl} className="font-semibold hover:underline">
+                            Save
+                          </a>
+                        </div>
+                        <audio src={fileUrl} controls preload="metadata" className="h-9 w-full min-w-[210px]" />
+                      </div>
+                    )}
+
                     {(item.itemType === "pdf" || item.itemType === "file") && item.storageKey && (
                       <div className="mb-1.5 flex items-center justify-between gap-3 rounded-xl bg-black/5 p-2.5 dark:bg-black/25">
                         <div className="flex min-w-0 items-center gap-2.5">
@@ -1085,7 +1623,7 @@ export function WorkspaceApp({
                     {item.textContent && (
                       <div>
                         <p className="whitespace-pre-wrap break-words text-[13.5px] leading-relaxed">
-                          {item.textContent}
+                          {renderMentionText(item.textContent, user.name)}
                         </p>
                         {urls.length > 0 && (
                           <div className="mt-1.5 flex flex-wrap gap-1.5">
@@ -1107,38 +1645,107 @@ export function WorkspaceApp({
                     )}
 
                     <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                      <button
-                        type="button"
-                        onClick={() => handleToggleReaction(item.id, "super_fire")}
-                        title={
-                          superFire?.userNames.length
-                            ? `Super Fire by: ${superFire.userNames.join(", ")}`
-                            : "React Super Fire"
-                        }
-                        className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold transition active:scale-95 ${
-                          hasSuperFired
-                            ? "bg-gradient-to-r from-orange-500 to-rose-500 text-white shadow-xs"
-                            : superFire && superFire.count > 0
-                            ? "bg-orange-500/15 text-orange-600 hover:bg-orange-500/25 dark:bg-orange-500/20 dark:text-orange-300"
-                            : "bg-black/5 text-slate-600 opacity-75 hover:bg-orange-500/15 hover:text-orange-600 hover:opacity-100 dark:bg-white/10 dark:text-slate-300"
-                        }`}
-                      >
-                        <Flame className="h-3 w-3" />
-                        <span>Super Fire</span>
-                        {superFire && superFire.count > 0 && (
-                          <span className="ml-0.5 rounded-full bg-black/15 px-1.5 text-[10px]">
-                            {superFire.count}
-                          </span>
-                        )}
-                      </button>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handleToggleReaction(item.id, "super_fire")}
+                          title={
+                            superFire?.userNames.length
+                              ? `Super Fire by: ${superFire.userNames.join(", ")}`
+                              : "React Super Fire"
+                          }
+                          className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold transition active:scale-95 ${
+                            hasSuperFired
+                              ? "bg-gradient-to-r from-orange-500 via-amber-500 to-rose-500 text-white shadow-xs"
+                              : hasAnySuperFire
+                              ? "bg-orange-500/15 text-orange-700 hover:bg-orange-500/25 dark:bg-orange-500/25 dark:text-orange-200"
+                              : "bg-black/5 opacity-75 hover:bg-orange-500/15 hover:text-orange-600 hover:opacity-100 dark:bg-white/10"
+                          }`}
+                        >
+                          <Flame
+                            className={`h-3.5 w-3.5 ${
+                              hasAnySuperFire ? "fire-flame-icon text-orange-300" : ""
+                            }`}
+                          />
+                          <span>Super Fire</span>
+                          {hasAnySuperFire && (
+                            <span className="ml-0.5 rounded-full bg-black/20 px-1.5 text-[10px]">
+                              {superFire!.count}
+                            </span>
+                          )}
+                        </button>
 
-                      <span className="text-[10px] opacity-60">
-                        {new Date(item.createdAt).toLocaleTimeString([], {
-                          hour: "2-digit",
-                          minute: "2-digit",
-                        })}
-                      </span>
+                        {superFire && superFire.userNames.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1">
+                            {superFire.userNames.slice(0, 5).map((rName, idx) => (
+                              <span
+                                key={`${rName}-${idx}`}
+                                className="inline-flex items-center gap-0.5 rounded-full border border-orange-400/50 bg-gradient-to-r from-orange-500/20 to-amber-500/20 px-2 py-0.5 text-[10px] font-bold text-orange-800 dark:text-orange-200"
+                              >
+                                <span aria-hidden="true">🔥</span>
+                                {rName}
+                              </span>
+                            ))}
+                            {superFire.userNames.length > 5 && (
+                              <span
+                                title={superFire.userNames.join(", ")}
+                                className="rounded-full bg-orange-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-orange-700 dark:text-orange-200"
+                              >
+                                +{superFire.userNames.length - 5}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-2 text-[10px] opacity-70">
+                        {(seenCount > 0 || downloadedCount > 0) && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedReceiptsId(receiptsExpanded ? null : item.id)
+                            }
+                            className="inline-flex items-center gap-1 rounded px-1 py-0.5 font-medium hover:bg-black/10 dark:hover:bg-white/10"
+                            title="View Seen & Downloaded details"
+                          >
+                            <Eye className="h-3 w-3" />
+                            {seenCount}
+                            {Boolean(item.storageKey) && (
+                              <>
+                                <span>·</span>
+                                <Download className="h-3 w-3" />
+                                {downloadedCount}
+                              </>
+                            )}
+                          </button>
+                        )}
+                        <span>
+                          {new Date(item.createdAt).toLocaleTimeString([], {
+                            hour: "2-digit",
+                            minute: "2-digit",
+                          })}
+                        </span>
+                      </div>
                     </div>
+
+                    {receiptsExpanded && receiptsList.length > 0 && (
+                      <div className="mt-1.5 rounded-lg bg-black/5 px-2.5 py-1.5 text-[10.5px] dark:bg-black/25">
+                        <div>
+                          <span className="font-semibold">Viewed ({seenCount}):</span>{" "}
+                          {seenByNames.length > 0
+                            ? seenByNames.join(", ")
+                            : "No other viewers yet"}
+                        </div>
+                        {Boolean(item.storageKey) && (
+                          <div className="mt-0.5">
+                            <span className="font-semibold">Downloaded ({downloadedCount}):</span>{" "}
+                            {downloadedByNames.length > 0
+                              ? downloadedByNames.join(", ")
+                              : "None yet"}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 </div>
               );
@@ -1171,77 +1778,193 @@ export function WorkspaceApp({
                 </div>
               )}
 
-              <div className="flex items-end gap-2">
-                {canUploadFiles && (
-                  <>
-                    <input
-                      ref={fileInputRef}
-                      type="file"
-                      multiple
-                      className="hidden"
-                      onChange={async (e) => {
-                        const list = Array.from(e.target.files || []);
-                        e.target.value = "";
-                        await handleUploadFiles(list);
-                      }}
-                    />
+              {replyingTo && (
+                <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border-l-4 border-[#00a884] bg-white px-3 py-2 text-xs shadow-2xs dark:bg-[#111b21]">
+                  <div className="min-w-0 flex-1">
+                    <div className="font-bold text-[#008069] dark:text-[#00a884]">
+                      Replying to {replyingTo.senderName}
+                    </div>
+                    <div className="truncate text-slate-600 dark:text-slate-300">
+                      {replyingTo.fileName || replyingTo.textContent || "Message"}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setReplyingTo(null)}
+                    className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                    aria-label="Cancel reply"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+              )}
+
+              {mentionSuggestions.length > 0 && canSendText && (
+                <div className="mb-2 flex flex-wrap gap-1.5 rounded-xl border border-slate-200 bg-white p-2 shadow-sm dark:border-slate-700 dark:bg-[#111b21]">
+                  {mentionSuggestions.map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => insertMention(m.label)}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#f0f2f5] px-2.5 py-1 text-xs font-semibold text-slate-800 hover:bg-[#00a884] hover:text-white dark:bg-[#202c33] dark:text-slate-100"
+                    >
+                      <span>@{m.label}</span>
+                      <span className="text-[10px] opacity-65">{m.subtitle}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {recordingVoice ? (
+                <div className="flex items-center justify-between gap-3 rounded-2xl bg-white px-4 py-2.5 shadow-2xs dark:bg-[#2a3942]">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-rose-600 dark:text-rose-400">
+                    <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-rose-500" />
+                    Recording Voice Note ·{" "}
+                    {`${Math.floor(voiceSeconds / 60)}:${String(voiceSeconds % 60).padStart(2, "0")}`}
+                  </div>
+                  <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      disabled={sending}
-                      onClick={() => fileInputRef.current?.click()}
-                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white text-slate-600 shadow-2xs transition hover:bg-slate-100 disabled:opacity-50 dark:bg-[#2a3942] dark:text-[#aebac1]"
-                      title="Attach Photos, Videos, PDFs, or Files"
-                      aria-label="Attach files"
+                      onClick={() => stopVoiceRecording(true)}
+                      className="rounded-xl border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 dark:border-slate-600 dark:text-slate-200"
                     >
-                      <Paperclip className="h-5 w-5" />
+                      Cancel
                     </button>
-                  </>
-                )}
-
-                {canSendText && (
-                  <button
-                    type="button"
-                    disabled={sending}
-                    onClick={handleQuickPasteButton}
-                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white text-slate-600 shadow-2xs transition hover:bg-slate-100 disabled:opacity-50 dark:bg-[#2a3942] dark:text-[#aebac1]"
-                    title="Paste clipboard text or image"
-                    aria-label="Paste from clipboard"
-                  >
-                    <ClipboardPaste className="h-5 w-5" />
-                  </button>
-                )}
-
-                {canSendText && (
-                  <div className="flex-1 rounded-2xl bg-white px-4 py-2 shadow-2xs dark:bg-[#2a3942]">
-                    <textarea
-                      rows={1}
-                      value={composerText}
-                      onChange={(e) => setComposerText(e.target.value)}
-                      onPaste={handlePasteEvent}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" && !e.shiftKey) {
-                          e.preventDefault();
-                          handleSendText();
-                        }
-                      }}
-                      placeholder={`Message ${channel.title} (or Ctrl+V screenshot)...`}
-                      className="max-h-28 w-full resize-none bg-transparent text-sm text-slate-900 outline-none placeholder:text-slate-400 dark:text-white"
-                    />
+                    <button
+                      type="button"
+                      onClick={() => stopVoiceRecording(false)}
+                      className="inline-flex items-center gap-1 rounded-xl bg-[#00a884] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#008f6f]"
+                    >
+                      <Square className="h-3 w-3 fill-current" />
+                      Send Voice
+                    </button>
                   </div>
-                )}
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {canUploadFiles && (
+                      <>
+                        <input
+                          ref={fileInputRef}
+                          type="file"
+                          multiple
+                          className="hidden"
+                          onChange={async (e) => {
+                            const list = Array.from(e.target.files || []);
+                            e.target.value = "";
+                            await handleUploadFiles(list);
+                          }}
+                        />
+                        <input
+                          ref={folderInputRef}
+                          type="file"
+                          multiple
+                          className="hidden"
+                          onChange={async (e) => {
+                            const list = Array.from(e.target.files || []);
+                            e.target.value = "";
+                            await handleUploadFiles(list);
+                          }}
+                        />
+                        <button
+                          type="button"
+                          disabled={sending}
+                          onClick={() => fileInputRef.current?.click()}
+                          className="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 shadow-2xs transition hover:bg-slate-100 disabled:opacity-50 dark:bg-[#2a3942] dark:text-[#d1d7db]"
+                          title="Attach Photos, Videos, PDFs, or Files"
+                          aria-label="Attach files"
+                        >
+                          <Paperclip className="h-3.5 w-3.5 text-[#00a884]" />
+                          <span>Files</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={sending}
+                          onClick={() => setScanModalOpen(true)}
+                          className="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 shadow-2xs transition hover:bg-slate-100 disabled:opacity-50 dark:bg-[#2a3942] dark:text-[#d1d7db]"
+                          title="Scan pages to PDF"
+                          aria-label="Scan to PDF"
+                        >
+                          <Camera className="h-3.5 w-3.5 text-indigo-500 dark:text-indigo-400" />
+                          <span>Scan PDF</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={sending}
+                          onClick={() => folderInputRef.current?.click()}
+                          className="hidden items-center gap-1 rounded-full bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 shadow-2xs transition hover:bg-slate-100 disabled:opacity-50 dark:bg-[#2a3942] dark:text-[#d1d7db] sm:inline-flex"
+                          title="Upload an entire Folder"
+                          aria-label="Upload folder"
+                        >
+                          <FolderUp className="h-3.5 w-3.5 text-amber-500" />
+                          <span>Folder</span>
+                        </button>
+                      </>
+                    )}
 
-                {canSendText && (
-                  <button
-                    type="button"
-                    disabled={sending || !composerText.trim()}
-                    onClick={handleSendText}
-                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#00a884] text-white shadow-sm transition hover:bg-[#008f6f] disabled:opacity-40"
-                    aria-label="Send message"
-                  >
-                    <Send className="h-4 w-4" />
-                  </button>
-                )}
-              </div>
+                    {canSendText && (
+                      <button
+                        type="button"
+                        disabled={sending}
+                        onClick={handleQuickPasteButton}
+                        className="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 shadow-2xs transition hover:bg-slate-100 disabled:opacity-50 dark:bg-[#2a3942] dark:text-[#d1d7db]"
+                        title="Paste clipboard text or image"
+                        aria-label="Paste from clipboard"
+                      >
+                        <ClipboardPaste className="h-3.5 w-3.5 text-sky-500" />
+                        <span>Paste</span>
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex items-end gap-2">
+                    {canSendText && (
+                      <div className="min-w-0 flex-1 rounded-2xl bg-white px-4 py-2 shadow-2xs dark:bg-[#2a3942]">
+                        <textarea
+                          rows={1}
+                          value={composerText}
+                          onChange={(e) => setComposerText(e.target.value)}
+                          onPaste={handlePasteEvent}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" && !e.shiftKey) {
+                              e.preventDefault();
+                              handleSendText();
+                            }
+                          }}
+                          placeholder={`Message ${channel.title} (type @ to mention, Ctrl+V screenshot)...`}
+                          className="max-h-28 w-full resize-none bg-transparent text-sm text-slate-900 outline-none placeholder:text-slate-400 dark:text-white"
+                        />
+                      </div>
+                    )}
+
+                    {canUploadFiles && (
+                      <button
+                        type="button"
+                        disabled={sending}
+                        onClick={startVoiceRecording}
+                        className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white text-slate-600 shadow-2xs transition hover:bg-slate-100 disabled:opacity-50 dark:bg-[#2a3942] dark:text-[#aebac1]"
+                        title="Record Voice Note"
+                        aria-label="Record voice note"
+                      >
+                        <Mic className="h-4.5 w-4.5" />
+                      </button>
+                    )}
+
+                    {canSendText && (
+                      <button
+                        type="button"
+                        disabled={sending || !composerText.trim()}
+                        onClick={handleSendText}
+                        className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#00a884] text-white shadow-sm transition hover:bg-[#008f6f] disabled:opacity-40"
+                        aria-label="Send message"
+                      >
+                        <Send className="h-4 w-4" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
             </>
           )}
         </div>
@@ -1300,12 +2023,13 @@ export function WorkspaceApp({
             .filter((item) => item.visible)
             .map((item) => {
               const active = navTab === item.key;
+              const badgeCount = item.key === "rooms" ? totalRoomsUnread : 0;
               return (
                 <button
                   key={item.key}
                   type="button"
                   onClick={() => handleSwitchNavTab(item.key)}
-                  className={`flex w-full flex-col items-center gap-1 rounded-2xl px-1.5 py-2.5 text-[11px] font-semibold transition ${
+                  className={`relative flex w-full flex-col items-center gap-1 rounded-2xl px-1.5 py-2.5 text-[11px] font-semibold transition ${
                     active
                       ? "bg-[#00a884]/20 text-[#00a884]"
                       : "text-slate-400 hover:bg-white/5 hover:text-white"
@@ -1313,6 +2037,11 @@ export function WorkspaceApp({
                 >
                   {item.icon}
                   <span className="truncate">{item.label}</span>
+                  {badgeCount > 0 && (
+                    <span className="absolute top-1.5 right-2 flex h-4 min-w-4 items-center justify-center rounded-full bg-[#00a884] px-1 text-[9px] font-bold text-white">
+                      {badgeCount > 99 ? "99+" : badgeCount}
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -1412,6 +2141,7 @@ export function WorkspaceApp({
                 </div>
                 {filteredRooms.map((room) => {
                   const active = channel.scopeType === "room" && channel.scopeId === room.id;
+                  const unread = unreadMap[`room:${room.id}`] || 0;
                   return (
                     <button
                       key={room.id}
@@ -1434,8 +2164,15 @@ export function WorkspaceApp({
                         <Hash className="h-5 w-5" />
                       </div>
                       <div className="min-w-0 flex-1">
-                        <div className="truncate text-sm font-semibold text-slate-900 dark:text-white">
-                          {room.name}
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="truncate text-sm font-semibold text-slate-900 dark:text-white">
+                            {room.name}
+                          </span>
+                          {unread > 0 && (
+                            <span className="flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full bg-[#00a884] px-1.5 text-[10px] font-bold text-white">
+                              {unread > 99 ? "99+" : unread}
+                            </span>
+                          )}
                         </div>
                         <div className="truncate text-xs text-slate-500 dark:text-[#8696a0]">
                           {room.description || "Office sharing room"}
@@ -1463,6 +2200,8 @@ export function WorkspaceApp({
                   filteredStaff.map((member) => {
                     const dmId = canonicalDmScopeId(user.id, member.id);
                     const active = channel.scopeType === "dm" && channel.scopeId === dmId;
+                    const unread = unreadMap[`dm:${dmId}`] || 0;
+                    const isMemberAdmin = member.role === "admin";
                     return (
                       <button
                         key={member.id}
@@ -1490,12 +2229,32 @@ export function WorkspaceApp({
                         </div>
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center justify-between gap-2">
-                            <span className="truncate text-sm font-semibold text-slate-900 dark:text-white">
+                            <span
+                              className={`truncate text-sm ${
+                                isMemberAdmin
+                                  ? "aurora-name font-extrabold"
+                                  : "font-semibold text-slate-900 dark:text-white"
+                              }`}
+                            >
                               {member.name}
                             </span>
-                            <span className="shrink-0 rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-[#202c33] dark:text-[#8696a0]">
-                              {member.roleName}
-                            </span>
+                            <div className="flex shrink-0 items-center gap-1">
+                              {unread > 0 && (
+                                <span className="flex h-5 min-w-5 items-center justify-center rounded-full bg-[#00a884] px-1.5 text-[10px] font-bold text-white">
+                                  {unread > 99 ? "99+" : unread}
+                                </span>
+                              )}
+                              {isMemberAdmin ? (
+                                <span className="inline-flex items-center gap-0.5 rounded-full bg-gradient-to-r from-amber-500 via-yellow-300 to-amber-600 px-1.5 py-0.5 text-[9px] font-black uppercase tracking-wider text-amber-950">
+                                  <Crown className="h-2.5 w-2.5" />
+                                  Admin
+                                </span>
+                              ) : (
+                                <span className="rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-[#202c33] dark:text-[#8696a0]">
+                                  {member.roleName}
+                                </span>
+                              )}
+                            </div>
                           </div>
                           <div className="truncate text-xs text-slate-500 dark:text-[#8696a0]">
                             {member.title} · Tap to text or send files
@@ -1551,17 +2310,23 @@ export function WorkspaceApp({
             .filter((item) => item.visible)
             .map((item) => {
               const active = navTab === item.key;
+              const badgeCount = item.key === "rooms" ? totalRoomsUnread : 0;
               return (
                 <button
                   key={item.key}
                   type="button"
                   onClick={() => handleSwitchNavTab(item.key)}
-                  className={`flex flex-1 flex-col items-center gap-0.5 py-1 text-[11px] font-semibold ${
+                  className={`relative flex flex-1 flex-col items-center gap-0.5 py-1 text-[11px] font-semibold ${
                     active ? "text-[#00a884]" : "text-slate-500 dark:text-[#8696a0]"
                   }`}
                 >
                   {item.icon}
                   <span>{item.label}</span>
+                  {badgeCount > 0 && (
+                    <span className="absolute top-0.5 right-4 flex h-4 min-w-4 items-center justify-center rounded-full bg-[#00a884] px-1 text-[9px] font-bold text-white">
+                      {badgeCount > 99 ? "99+" : badgeCount}
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -1576,6 +2341,21 @@ export function WorkspaceApp({
       )}
 
       <PreviewModal item={previewItem} onClose={() => setPreviewItem(null)} />
+      <ForwardModal
+        item={forwardingItem}
+        bootstrap={bootstrap}
+        onClose={() => setForwardingItem(null)}
+        onForwarded={(targetLabel) => {
+          showToast(`Forwarded to ${targetLabel}`);
+        }}
+      />
+      <ScanToPdfModal
+        open={scanModalOpen}
+        onClose={() => setScanModalOpen(false)}
+        onCreatedPdf={async (pdfFile) => {
+          await handleUploadFiles([pdfFile]);
+        }}
+      />
       <LinkDeviceModal
         open={devicesModalOpen}
         onClose={() => setDevicesModalOpen(false)}

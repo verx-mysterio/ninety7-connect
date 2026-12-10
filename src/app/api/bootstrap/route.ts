@@ -9,6 +9,7 @@ export async function GET(req: Request) {
   try {
     const store = getStore();
     const workspace = await store.getWorkspace();
+    const vapidPublicKey = process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY?.trim() || null;
 
     if (!workspace) {
       const payload: BootstrapPayload = {
@@ -16,6 +17,8 @@ export async function GET(req: Request) {
         authenticated: false,
         storageMode: store.mode,
         storageUsage: null,
+        vapidPublicKey,
+        unreadCounts: {},
         workspace: null,
         user: null,
         device: null,
@@ -34,6 +37,8 @@ export async function GET(req: Request) {
         revoked,
         storageMode: store.mode,
         storageUsage: null,
+        vapidPublicKey,
+        unreadCounts: {},
         workspace,
         user: null,
         device: null,
@@ -46,11 +51,12 @@ export async function GET(req: Request) {
       return res;
     }
 
-    const [myDevices, rooms, staff, storageUsage] = await Promise.all([
+    const [myDevices, rooms, staff, storageUsage, unreadCounts] = await Promise.all([
       store.listMyDevices(session.user.id),
       store.listRoomsForUser(session.user.id, session.user.role),
       store.listActiveStaff(),
       store.getStorageUsage(),
+      store.getUnreadCounts(session.user.id, session.user.role),
     ]);
 
     const payload: BootstrapPayload = {
@@ -58,6 +64,8 @@ export async function GET(req: Request) {
       authenticated: true,
       storageMode: store.mode,
       storageUsage,
+      vapidPublicKey,
+      unreadCounts,
       workspace: session.workspace,
       user: session.user,
       device: session.device,

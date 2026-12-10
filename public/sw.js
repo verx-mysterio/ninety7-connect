@@ -1,4 +1,4 @@
-const CACHE_NAME = "ninety7-connect-v1";
+const CACHE_NAME = "ninety7-connect-v2";
 const SHARE_DB_NAME = "ninety7-share-inbox";
 const SHARE_STORE = "pending";
 
@@ -39,7 +39,6 @@ async function saveSharedPayload(payload) {
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
 
-  // Intercept Android Web Share Target POST requests
   if (event.request.method === "POST" && url.pathname === "/share-target") {
     event.respondWith(
       (async () => {
@@ -71,11 +70,44 @@ self.addEventListener("fetch", (event) => {
             receivedAt: Date.now(),
           });
         } catch {
-          // Ignore malformed share payloads and redirect anyway
+          // Ignore malformed payloads
         }
         return Response.redirect("/share-target?incoming=1", 303);
       })()
     );
     return;
   }
+});
+
+self.addEventListener("push", (event) => {
+  let data = { title: "Ninety7 Connect", body: "New shared message or file", url: "/" };
+  try {
+    if (event.data) {
+      data = { ...data, ...event.data.json() };
+    }
+  } catch {
+    if (event.data) data.body = event.data.text();
+  }
+
+  event.waitUntil(
+    self.registration.showNotification(data.title, {
+      body: data.body,
+      icon: "/icon-192.png",
+      badge: "/icon-192.png",
+      data: { url: data.url || "/" },
+    })
+  );
+});
+
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const targetUrl = event.notification.data?.url || "/";
+  event.waitUntil(
+    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clientList) => {
+      for (const client of clientList) {
+        if ("focus" in client) return client.focus();
+      }
+      if (self.clients.openWindow) return self.clients.openWindow(targetUrl);
+    })
+  );
 });

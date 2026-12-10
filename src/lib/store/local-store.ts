@@ -6,13 +6,17 @@ import { DatabaseSync } from "node:sqlite";
 import type { PermissionKey } from "@/lib/permissions";
 import { ALL_PERMISSION_KEYS, normalizePermissions } from "@/lib/permissions";
 import type {
+  AuditLogEntry,
   CustomRole,
   Device,
   Invite,
   Item,
   ItemReactionSummary,
+  ItemReceipt,
   ItemType,
   ItemWithSender,
+  PushSubscriptionRecord,
+  ReplyPreview,
   Role,
   Room,
   ScopeType,
@@ -114,6 +118,7 @@ export class LocalStore implements DataStore {
         slug text not null unique,
         description text not null default '',
         is_default integer not null default 0,
+        auto_expire_days integer,
         created_by text not null references users(id),
         created_at text not null
       );
@@ -150,12 +155,16 @@ export class LocalStore implements DataStore {
         scope_id text not null,
         sender_user_id text not null references users(id) on delete cascade,
         sender_device_id text references devices(id) on delete set null,
-        item_type text not null check (item_type in ('text', 'image', 'video', 'pdf', 'file')),
+        item_type text not null,
         text_content text,
         file_name text,
         file_size integer,
         mime_type text,
         storage_key text,
+        pinned_at text,
+        pinned_by text,
+        reply_to_item_id text,
+        forwarded_from_name text,
         created_at text not null
       );
 
@@ -170,12 +179,101 @@ export class LocalStore implements DataStore {
       );
 
       create index if not exists idx_item_reactions_item_id on item_reactions(item_id);
+
+      create table if not exists item_receipts (
+        item_id text not null references items(id) on delete cascade,
+        user_id text not null references users(id) on delete cascade,
+        seen_at text not null,
+        downloaded_at text,
+        primary key (item_id, user_id)
+      );
+
+      create index if not exists idx_item_receipts_item_id on item_receipts(item_id);
+
+      create table if not exists channel_reads (
+        user_id text not null references users(id) on delete cascade,
+        scope_type text not null,
+        scope_id text not null,
+        last_read_at text not null,
+        primary key (user_id, scope_type, scope_id)
+      );
+
+      create table if not exists push_subscriptions (
+        id text primary key,
+        user_id text not null references users(id) on delete cascade,
+        device_id text not null references devices(id) on delete cascade,
+        endpoint text not null unique,
+        p256dh text not null,
+        auth text not null,
+        created_at text not null
+      );
+
+      create table if not exists audit_logs (
+        id text primary key,
+        actor_user_id text,
+        actor_name text not null,
+        action text not null,
+        target_label text not null,
+        details text not null default '',
+        created_at text not null
+      );
+
+      create index if not exists idx_audit_logs_created on audit_logs(created_at desc);
     `);
 
+    this.migrateItemsConstraintIfNeeded();
     this.ensureColumn("users", "custom_role_id", "text references custom_roles(id) on delete set null");
     this.ensureColumn("users", "pin_hash", "text");
+    this.ensureColumn("rooms", "auto_expire_days", "integer");
     this.ensureColumn("invites", "custom_role_id", "text references custom_roles(id) on delete set null");
+    this.ensureColumn("items", "pinned_at", "text");
+    this.ensureColumn("items", "pinned_by", "text");
+    this.ensureColumn("items", "reply_to_item_id", "text");
+    this.ensureColumn("items", "forwarded_from_name", "text");
     this.seedBuiltinRoles();
+  }
+
+  private migrateItemsConstraintIfNeeded(): void {
+    const row = this.db
+      .prepare("select sql from sqlite_master where type = 'table' and name = 'items'")
+      .get() as Record<string, unknown> | undefined;
+    const sql = String(row?.sql || "");
+    if (sql.includes("check (item_type in") && !sql.includes("'audio'")) {
+      this.db.exec("PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;");
+      try {
+        this.db.exec(`
+          create table items_new (
+            id text primary key,
+            scope_type text not null check (scope_type in ('personal', 'room', 'dm')),
+            scope_id text not null,
+            sender_user_id text not null references users(id) on delete cascade,
+            sender_device_id text references devices(id) on delete set null,
+            item_type text not null,
+            text_content text,
+            file_name text,
+            file_size integer,
+            mime_type text,
+            storage_key text,
+            pinned_at text,
+            pinned_by text,
+            reply_to_item_id text,
+            forwarded_from_name text,
+            created_at text not null
+          );
+          insert into items_new (id, scope_type, scope_id, sender_user_id, sender_device_id, item_type, text_content, file_name, file_size, mime_type, storage_key, created_at)
+          select id, scope_type, scope_id, sender_user_id, sender_device_id, item_type, text_content, file_name, file_size, mime_type, storage_key, created_at from items;
+          drop table items;
+          alter table items_new rename to items;
+          create index if not exists idx_items_scope_created on items(scope_type, scope_id, created_at desc);
+        `);
+        this.db.exec("COMMIT");
+      } catch (err) {
+        this.db.exec("ROLLBACK");
+        throw err;
+      } finally {
+        this.db.exec("PRAGMA foreign_keys = ON;");
+      }
+    }
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -260,6 +358,10 @@ export class LocalStore implements DataStore {
       slug: String(row.slug),
       description: String(row.description || ""),
       isDefault: Boolean(row.is_default),
+      autoExpireDays:
+        row.auto_expire_days === null || row.auto_expire_days === undefined
+          ? null
+          : Number(row.auto_expire_days),
       createdBy: String(row.created_by),
       createdAt: String(row.created_at),
     };
@@ -329,11 +431,83 @@ export class LocalStore implements DataStore {
     return map;
   }
 
+  private getReceiptsMapSync(itemIds: string[]): Map<string, ItemReceipt[]> {
+    const map = new Map<string, ItemReceipt[]>();
+    if (itemIds.length === 0) return map;
+
+    const placeholders = itemIds.map(() => "?").join(",");
+    const rows = this.db
+      .prepare(
+        `select rc.item_id, rc.user_id, rc.seen_at, rc.downloaded_at, u.name as user_name
+         from item_receipts rc
+         join users u on u.id = rc.user_id
+         where rc.item_id in (${placeholders})
+         order by rc.seen_at asc`
+      )
+      .all(...itemIds) as Array<Record<string, unknown>>;
+
+    for (const row of rows) {
+      const itemId = String(row.item_id);
+      let list = map.get(itemId);
+      if (!list) {
+        list = [];
+        map.set(itemId, list);
+      }
+      list.push({
+        userId: String(row.user_id),
+        userName: String(row.user_name || "Staff"),
+        seenAt: String(row.seen_at),
+        downloadedAt: row.downloaded_at ? String(row.downloaded_at) : null,
+      });
+    }
+    return map;
+  }
+
+  private getReplyPreviewsMapSync(replyIds: string[]): Map<string, ReplyPreview> {
+    const map = new Map<string, ReplyPreview>();
+    const cleanIds = Array.from(new Set(replyIds.filter(Boolean)));
+    if (cleanIds.length === 0) return map;
+
+    const placeholders = cleanIds.map(() => "?").join(",");
+    const rows = this.db
+      .prepare(
+        `select i.id, i.item_type, i.text_content, i.file_name, u.name as sender_name
+         from items i
+         join users u on u.id = i.sender_user_id
+         where i.id in (${placeholders})`
+      )
+      .all(...cleanIds) as Array<Record<string, unknown>>;
+
+    for (const row of rows) {
+      const preview = row.text_content
+        ? String(row.text_content).slice(0, 90)
+        : row.file_name
+        ? String(row.file_name)
+        : String(row.item_type);
+      map.set(String(row.id), {
+        id: String(row.id),
+        senderName: String(row.sender_name || "Staff"),
+        itemType: row.item_type as ItemType,
+        preview,
+      });
+    }
+    return map;
+  }
+
   private mapItemWithSender(
     row: Record<string, unknown>,
-    reactionsMap?: Map<string, ItemReactionSummary[]>
+    reactionsMap?: Map<string, ItemReactionSummary[]>,
+    receiptsMap?: Map<string, ItemReceipt[]>,
+    replyMap?: Map<string, ReplyPreview>,
+    roles?: CustomRole[]
   ): ItemWithSender {
     const id = String(row.id);
+    const allRoles = roles || this.getRolesSync();
+    const senderRole = (row.sender_role as Role) || "staff";
+    const senderCustomRoleId = row.sender_custom_role_id ? String(row.sender_custom_role_id) : null;
+    const senderRoleMeta = resolveUserRoleMeta(senderRole, senderCustomRoleId, allRoles);
+    const replyId = row.reply_to_item_id ? String(row.reply_to_item_id) : null;
+
     return {
       id,
       scopeType: row.scope_type as ScopeType,
@@ -346,11 +520,19 @@ export class LocalStore implements DataStore {
       fileSize: row.file_size === null || row.file_size === undefined ? null : Number(row.file_size),
       mimeType: row.mime_type ? String(row.mime_type) : null,
       storageKey: row.storage_key ? String(row.storage_key) : null,
+      pinnedAt: row.pinned_at ? String(row.pinned_at) : null,
+      pinnedBy: row.pinned_by ? String(row.pinned_by) : null,
+      replyToItemId: replyId,
+      forwardedFromName: row.forwarded_from_name ? String(row.forwarded_from_name) : null,
       createdAt: String(row.created_at),
       senderName: String(row.sender_name || "Staff"),
       senderTitle: String(row.sender_title || "Office Staff"),
+      senderRole,
+      senderRoleName: senderRoleMeta.roleName,
       senderDeviceLabel: row.sender_device_label ? String(row.sender_device_label) : null,
       reactions: reactionsMap?.get(id) || [],
+      receipts: receiptsMap?.get(id) || [],
+      replyTo: replyId ? replyMap?.get(replyId) || null : null,
     };
   }
 
@@ -440,6 +622,7 @@ export class LocalStore implements DataStore {
           slug,
           description: template.description,
           isDefault: template.isDefault,
+          autoExpireDays: null,
           createdBy: userId,
           createdAt: now,
         });
@@ -833,6 +1016,7 @@ export class LocalStore implements DataStore {
     description: string;
     createdBy: string;
     memberIds?: string[];
+    autoExpireDays?: number | null;
   }): Promise<Room> {
     const now = new Date().toISOString();
     const id = crypto.randomUUID();
@@ -843,13 +1027,24 @@ export class LocalStore implements DataStore {
       slug = `${baseSlug}-${suffix++}`;
     }
 
+    const autoExpireDays =
+      params.autoExpireDays && params.autoExpireDays > 0 ? Math.floor(params.autoExpireDays) : null;
+
     this.db.exec("BEGIN IMMEDIATE");
     try {
       this.db
         .prepare(
-          "insert into rooms (id, name, slug, description, is_default, created_by, created_at) values (?, ?, ?, ?, 0, ?, ?)"
+          "insert into rooms (id, name, slug, description, is_default, auto_expire_days, created_by, created_at) values (?, ?, ?, ?, 0, ?, ?, ?)"
         )
-        .run(id, params.name.trim(), slug, params.description.trim(), params.createdBy, now);
+        .run(
+          id,
+          params.name.trim(),
+          slug,
+          params.description.trim(),
+          autoExpireDays,
+          params.createdBy,
+          now
+        );
 
       const uniqueMembers = Array.from(new Set([params.createdBy, ...(params.memberIds || [])]));
       const stmt = this.db.prepare("insert or ignore into room_members (room_id, user_id, added_at) values (?, ?, ?)");
@@ -868,9 +1063,17 @@ export class LocalStore implements DataStore {
       slug,
       description: params.description.trim(),
       isDefault: false,
+      autoExpireDays,
       createdBy: params.createdBy,
       createdAt: now,
     };
+  }
+
+  async setRoomAutoExpire(roomId: string, autoExpireDays: number | null): Promise<void> {
+    const days = autoExpireDays && autoExpireDays > 0 ? Math.floor(autoExpireDays) : null;
+    this.db
+      .prepare("update rooms set auto_expire_days = ? where id = ?")
+      .run(days, roomId);
   }
 
   async setRoomMembers(roomId: string, userIds: string[]): Promise<void> {
@@ -1219,7 +1422,7 @@ export class LocalStore implements DataStore {
 
     const rows = this.db
       .prepare(
-        `select i.*, u.name as sender_name, u.title as sender_title, d.label as sender_device_label
+        `select i.*, u.name as sender_name, u.title as sender_title, u.role as sender_role, u.custom_role_id as sender_custom_role_id, d.label as sender_device_label
          from items i
          join users u on u.id = i.sender_user_id
          left join devices d on d.id = i.sender_device_id
@@ -1229,14 +1432,19 @@ export class LocalStore implements DataStore {
       )
       .all(...args) as Array<Record<string, unknown>>;
 
-    const reactionsMap = this.getReactionsMapSync(rows.map((r) => String(r.id)));
-    return rows.map((r) => this.mapItemWithSender(r, reactionsMap));
+    const itemIds = rows.map((r) => String(r.id));
+    const replyIds = rows.map((r) => (r.reply_to_item_id ? String(r.reply_to_item_id) : ""));
+    const reactionsMap = this.getReactionsMapSync(itemIds);
+    const receiptsMap = this.getReceiptsMapSync(itemIds);
+    const replyMap = this.getReplyPreviewsMapSync(replyIds);
+    const roles = this.getRolesSync();
+    return rows.map((r) => this.mapItemWithSender(r, reactionsMap, receiptsMap, replyMap, roles));
   }
 
   async getItemById(itemId: string): Promise<ItemWithSender | null> {
     const row = this.db
       .prepare(
-        `select i.*, u.name as sender_name, u.title as sender_title, d.label as sender_device_label
+        `select i.*, u.name as sender_name, u.title as sender_title, u.role as sender_role, u.custom_role_id as sender_custom_role_id, d.label as sender_device_label
          from items i
          join users u on u.id = i.sender_user_id
          left join devices d on d.id = i.sender_device_id
@@ -1245,7 +1453,11 @@ export class LocalStore implements DataStore {
       .get(itemId) as Record<string, unknown> | undefined;
     if (!row) return null;
     const reactionsMap = this.getReactionsMapSync([itemId]);
-    return this.mapItemWithSender(row, reactionsMap);
+    const receiptsMap = this.getReceiptsMapSync([itemId]);
+    const replyMap = this.getReplyPreviewsMapSync(
+      row.reply_to_item_id ? [String(row.reply_to_item_id)] : []
+    );
+    return this.mapItemWithSender(row, reactionsMap, receiptsMap, replyMap);
   }
 
   async createItem(params: CreateItemParams): Promise<ItemWithSender> {
@@ -1255,8 +1467,8 @@ export class LocalStore implements DataStore {
     this.db
       .prepare(
         `insert into items
-         (id, scope_type, scope_id, sender_user_id, sender_device_id, item_type, text_content, file_name, file_size, mime_type, storage_key, created_at)
-         values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         (id, scope_type, scope_id, sender_user_id, sender_device_id, item_type, text_content, file_name, file_size, mime_type, storage_key, reply_to_item_id, forwarded_from_name, created_at)
+         values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
@@ -1270,6 +1482,8 @@ export class LocalStore implements DataStore {
         params.fileSize ?? null,
         params.mimeType || null,
         params.storageKey || null,
+        params.replyToItemId || null,
+        params.forwardedFromName || null,
         now
       );
 
@@ -1285,6 +1499,291 @@ export class LocalStore implements DataStore {
     if (!existing) return null;
     this.db.prepare("delete from items where id = ?").run(itemId);
     return existing;
+  }
+
+  async countStorageKeyRefs(storageKey: string): Promise<number> {
+    const row = this.db
+      .prepare("select count(*) as cnt from items where storage_key = ?")
+      .get(storageKey) as Record<string, unknown> | undefined;
+    return Number(row?.cnt || 0);
+  }
+
+  async toggleItemPin(
+    itemId: string,
+    userId: string
+  ): Promise<{ pinnedAt: string | null; pinnedBy: string | null } | null> {
+    const row = this.db.prepare("select pinned_at from items where id = ?").get(itemId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) return null;
+    const pinnedAt = row.pinned_at ? null : new Date().toISOString();
+    const pinnedBy = pinnedAt ? userId : null;
+    this.db
+      .prepare("update items set pinned_at = ?, pinned_by = ? where id = ?")
+      .run(pinnedAt, pinnedBy, itemId);
+    return { pinnedAt, pinnedBy };
+  }
+
+  async forwardItem(params: {
+    itemId: string;
+    targetScopeType: ScopeType;
+    targetScopeId: string;
+    senderUserId: string;
+    senderDeviceId: string;
+  }): Promise<ItemWithSender | null> {
+    const original = await this.getItemById(params.itemId);
+    if (!original) return null;
+    return this.createItem({
+      scopeType: params.targetScopeType,
+      scopeId: params.targetScopeId,
+      senderUserId: params.senderUserId,
+      senderDeviceId: params.senderDeviceId,
+      itemType: original.itemType,
+      textContent: original.textContent,
+      fileName: original.fileName,
+      fileSize: original.fileSize,
+      mimeType: original.mimeType,
+      storageKey: original.storageKey,
+      forwardedFromName: original.forwardedFromName || original.senderName,
+    });
+  }
+
+  async markItemsSeen(itemIds: string[], userId: string): Promise<void> {
+    if (itemIds.length === 0) return;
+    const now = new Date().toISOString();
+    const stmt = this.db.prepare(
+      "insert or ignore into item_receipts (item_id, user_id, seen_at) values (?, ?, ?)"
+    );
+    for (const id of itemIds) {
+      stmt.run(id, userId, now);
+    }
+  }
+
+  async markItemDownloaded(itemId: string, userId: string): Promise<void> {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `insert into item_receipts (item_id, user_id, seen_at, downloaded_at)
+         values (?, ?, ?, ?)
+         on conflict(item_id, user_id) do update set downloaded_at = excluded.downloaded_at`
+      )
+      .run(itemId, userId, now, now);
+  }
+
+  async markChannelRead(userId: string, scopeType: ScopeType, scopeId: string): Promise<void> {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `insert into channel_reads (user_id, scope_type, scope_id, last_read_at)
+         values (?, ?, ?, ?)
+         on conflict(user_id, scope_type, scope_id) do update set last_read_at = excluded.last_read_at`
+      )
+      .run(userId, scopeType, scopeId, now);
+  }
+
+  async getUnreadCounts(userId: string, role: Role): Promise<Record<string, number>> {
+    const counts: Record<string, number> = {};
+    const reads = this.db
+      .prepare("select scope_type, scope_id, last_read_at from channel_reads where user_id = ?")
+      .all(userId) as Array<Record<string, unknown>>;
+    const readMap = new Map<string, string>();
+    for (const r of reads) {
+      readMap.set(`${r.scope_type}:${r.scope_id}`, String(r.last_read_at));
+    }
+
+    const rooms = await this.listRoomsForUser(userId, role);
+    for (const room of rooms) {
+      const key = `room:${room.id}`;
+      const since = readMap.get(key) || "1970-01-01T00:00:00.000Z";
+      const row = this.db
+        .prepare(
+          "select count(*) as cnt from items where scope_type = 'room' and scope_id = ? and created_at > ? and sender_user_id != ?"
+        )
+        .get(room.id, since, userId) as Record<string, unknown> | undefined;
+      const cnt = Number(row?.cnt || 0);
+      if (cnt > 0) counts[key] = cnt;
+    }
+
+    const staff = await this.listActiveStaff();
+    for (const member of staff) {
+      if (member.id === userId) continue;
+      const dmId = canonicalDmScopeId(userId, member.id);
+      const key = `dm:${dmId}`;
+      const since = readMap.get(key) || "1970-01-01T00:00:00.000Z";
+      const row = this.db
+        .prepare(
+          "select count(*) as cnt from items where scope_type = 'dm' and scope_id = ? and created_at > ? and sender_user_id != ?"
+        )
+        .get(dmId, since, userId) as Record<string, unknown> | undefined;
+      const cnt = Number(row?.cnt || 0);
+      if (cnt > 0) counts[key] = cnt;
+    }
+
+    return counts;
+  }
+
+  async listLargestFiles(limit = 30): Promise<
+    Array<{
+      id: string;
+      fileName: string;
+      fileSize: number;
+      scopeType: ScopeType;
+      scopeId: string;
+      senderName: string;
+      createdAt: string;
+      pinnedAt: string | null;
+    }>
+  > {
+    const rows = this.db
+      .prepare(
+        `select i.id, i.file_name, i.file_size, i.scope_type, i.scope_id, i.created_at, i.pinned_at, u.name as sender_name
+         from items i
+         join users u on u.id = i.sender_user_id
+         where i.storage_key is not null and i.file_size is not null
+         order by i.file_size desc
+         limit ?`
+      )
+      .all(limit) as Array<Record<string, unknown>>;
+
+    return rows.map((r) => ({
+      id: String(r.id),
+      fileName: String(r.file_name || "file"),
+      fileSize: Number(r.file_size || 0),
+      scopeType: r.scope_type as ScopeType,
+      scopeId: String(r.scope_id),
+      senderName: String(r.sender_name || "Staff"),
+      createdAt: String(r.created_at),
+      pinnedAt: r.pinned_at ? String(r.pinned_at) : null,
+    }));
+  }
+
+  async runAutoExpireCleanup(): Promise<number> {
+    const rooms = this.db
+      .prepare("select id, auto_expire_days from rooms where auto_expire_days is not null and auto_expire_days > 0")
+      .all() as Array<Record<string, unknown>>;
+
+    let removed = 0;
+    for (const room of rooms) {
+      const days = Number(room.auto_expire_days);
+      const cutoff = new Date(Date.now() - days * 86400 * 1000).toISOString();
+      const expired = this.db
+        .prepare(
+          "select id, storage_key from items where scope_type = 'room' and scope_id = ? and pinned_at is null and created_at < ?"
+        )
+        .all(String(room.id), cutoff) as Array<Record<string, unknown>>;
+
+      for (const item of expired) {
+        this.db.prepare("delete from items where id = ?").run(String(item.id));
+        removed++;
+        if (item.storage_key) {
+          const refs = await this.countStorageKeyRefs(String(item.storage_key));
+          if (refs === 0) {
+            await this.deleteStoredFile(String(item.storage_key));
+          }
+        }
+      }
+    }
+    return removed;
+  }
+
+  async savePushSubscription(params: {
+    userId: string;
+    deviceId: string;
+    endpoint: string;
+    p256dh: string;
+    auth: string;
+  }): Promise<void> {
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `insert into push_subscriptions (id, user_id, device_id, endpoint, p256dh, auth, created_at)
+         values (?, ?, ?, ?, ?, ?, ?)
+         on conflict(endpoint) do update set user_id = excluded.user_id, device_id = excluded.device_id, p256dh = excluded.p256dh, auth = excluded.auth`
+      )
+      .run(id, params.userId, params.deviceId, params.endpoint, params.p256dh, params.auth, now);
+  }
+
+  async listPushSubscriptionsForScope(
+    scopeType: ScopeType,
+    scopeId: string,
+    excludeUserId?: string
+  ): Promise<PushSubscriptionRecord[]> {
+    let userIds: string[] = [];
+    if (scopeType === "personal") {
+      userIds = [scopeId];
+    } else if (scopeType === "dm") {
+      userIds = scopeId.split("__").filter((u) => u && u !== excludeUserId);
+    } else if (scopeType === "room") {
+      const members = this.db
+        .prepare("select user_id from room_members where room_id = ?")
+        .all(scopeId) as Array<Record<string, unknown>>;
+      const admins = this.db
+        .prepare("select id from users where role = 'admin' and status = 'active'")
+        .all() as Array<Record<string, unknown>>;
+      userIds = Array.from(
+        new Set([...members.map((m) => String(m.user_id)), ...admins.map((a) => String(a.id))])
+      ).filter((u) => u !== excludeUserId);
+    }
+    if (userIds.length === 0) return [];
+    const placeholders = userIds.map(() => "?").join(",");
+    const rows = this.db
+      .prepare(
+        `select ps.* from push_subscriptions ps
+         join devices d on d.id = ps.device_id
+         where ps.user_id in (${placeholders}) and d.revoked_at is null`
+      )
+      .all(...userIds) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      userId: String(r.user_id),
+      deviceId: String(r.device_id),
+      endpoint: String(r.endpoint),
+      p256dh: String(r.p256dh),
+      auth: String(r.auth),
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  async deletePushSubscription(endpoint: string): Promise<void> {
+    this.db.prepare("delete from push_subscriptions where endpoint = ?").run(endpoint);
+  }
+
+  async addAuditLog(params: {
+    actorUserId: string | null;
+    actorName: string;
+    action: string;
+    targetLabel: string;
+    details?: string;
+  }): Promise<void> {
+    this.db
+      .prepare(
+        "insert into audit_logs (id, actor_user_id, actor_name, action, target_label, details, created_at) values (?, ?, ?, ?, ?, ?, ?)"
+      )
+      .run(
+        crypto.randomUUID(),
+        params.actorUserId,
+        params.actorName,
+        params.action,
+        params.targetLabel,
+        params.details || "",
+        new Date().toISOString()
+      );
+  }
+
+  async listAuditLogs(limit = 60): Promise<AuditLogEntry[]> {
+    const rows = this.db
+      .prepare("select * from audit_logs order by created_at desc limit ?")
+      .all(limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      actorUserId: r.actor_user_id ? String(r.actor_user_id) : null,
+      actorName: String(r.actor_name),
+      action: String(r.action),
+      targetLabel: String(r.target_label),
+      details: String(r.details || ""),
+      createdAt: String(r.created_at),
+    }));
   }
 
   async toggleReaction(params: {

@@ -25,6 +25,12 @@ export function classifyItemType(
     return "text";
   }
   if (
+    mime.startsWith("audio/") ||
+    ["mp3", "ogg", "wav", "m4a", "aac", "opus"].includes(ext)
+  ) {
+    return "audio";
+  }
+  if (
     mime.startsWith("image/") ||
     ["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "heic"].includes(ext)
   ) {

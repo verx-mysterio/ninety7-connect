@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { requireSession, userHasPermission } from "@/lib/auth/guards";
+import { sendPushForItem } from "@/lib/push";
 import { publishRealtime } from "@/lib/realtime/bus";
 import { getStore } from "@/lib/store";
 import type { ItemType, ScopeType } from "@/lib/types";
@@ -41,6 +42,17 @@ export async function GET(req: Request) {
     limit: Number.isFinite(limit) ? limit : 120,
   });
 
+  // Mark channel read & seen receipts for other users' items
+  const otherItemIds = items
+    .filter((i) => i.senderUserId !== auth.session.user.id)
+    .map((i) => i.id);
+  await Promise.all([
+    store.markChannelRead(auth.session.user.id, scopeType, scopeId),
+    otherItemIds.length > 0
+      ? store.markItemsSeen(otherItemIds, auth.session.user.id)
+      : Promise.resolve(),
+  ]);
+
   return NextResponse.json({ items });
 }
 
@@ -56,6 +68,7 @@ export async function POST(req: Request) {
     fileSize?: number;
     mimeType?: string;
     storageKey?: string;
+    replyToItemId?: string;
   };
 
   const scopeType = body.scopeType || "personal";
@@ -119,8 +132,12 @@ export async function POST(req: Request) {
     fileSize: body.fileSize ?? null,
     mimeType: body.mimeType || null,
     storageKey,
+    replyToItemId: body.replyToItemId || null,
   });
 
+  await store.markChannelRead(auth.session.user.id, scopeType, scopeId);
   publishRealtime({ type: "item:created", item });
+  sendPushForItem(store, item).catch(() => {});
+
   return NextResponse.json({ item }, { status: 201 });
 }

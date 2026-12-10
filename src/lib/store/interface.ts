@@ -1,5 +1,6 @@
 import type { PermissionKey } from "@/lib/permissions";
 import type {
+  AuditLogEntry,
   CustomRole,
   Device,
   Invite,
@@ -8,6 +9,7 @@ import type {
   ItemReactionSummary,
   ItemType,
   ItemWithSender,
+  PushSubscriptionRecord,
   Role,
   Room,
   ScopeType,
@@ -48,6 +50,8 @@ export interface CreateItemParams {
   fileSize?: number | null;
   mimeType?: string | null;
   storageKey?: string | null;
+  replyToItemId?: string | null;
+  forwardedFromName?: string | null;
 }
 
 export interface DataStore {
@@ -113,8 +117,10 @@ export interface DataStore {
     description: string;
     createdBy: string;
     memberIds?: string[];
+    autoExpireDays?: number | null;
   }): Promise<Room>;
   setRoomMembers(roomId: string, userIds: string[]): Promise<void>;
+  setRoomAutoExpire(roomId: string, autoExpireDays: number | null): Promise<void>;
   deleteRoom(roomId: string): Promise<boolean>;
   canAccessScope(
     userId: string,
@@ -148,11 +154,65 @@ export interface DataStore {
   getItemById(itemId: string): Promise<ItemWithSender | null>;
   createItem(params: CreateItemParams): Promise<ItemWithSender>;
   deleteItem(itemId: string): Promise<Item | null>;
+  countStorageKeyRefs(storageKey: string): Promise<number>;
   toggleReaction(params: {
     itemId: string;
     userId: string;
     reaction: string;
   }): Promise<ItemReactionSummary[]>;
+  toggleItemPin(
+    itemId: string,
+    userId: string
+  ): Promise<{ pinnedAt: string | null; pinnedBy: string | null } | null>;
+  forwardItem(params: {
+    itemId: string;
+    targetScopeType: ScopeType;
+    targetScopeId: string;
+    senderUserId: string;
+    senderDeviceId: string;
+  }): Promise<ItemWithSender | null>;
+
+  markItemsSeen(itemIds: string[], userId: string): Promise<void>;
+  markItemDownloaded(itemId: string, userId: string): Promise<void>;
+  markChannelRead(userId: string, scopeType: ScopeType, scopeId: string): Promise<void>;
+  getUnreadCounts(userId: string, role: Role): Promise<Record<string, number>>;
+
+  listLargestFiles(limit?: number): Promise<
+    Array<{
+      id: string;
+      fileName: string;
+      fileSize: number;
+      scopeType: ScopeType;
+      scopeId: string;
+      senderName: string;
+      createdAt: string;
+      pinnedAt: string | null;
+    }>
+  >;
+  runAutoExpireCleanup(): Promise<number>;
+
+  savePushSubscription(params: {
+    userId: string;
+    deviceId: string;
+    endpoint: string;
+    p256dh: string;
+    auth: string;
+  }): Promise<void>;
+  listPushSubscriptionsForScope(
+    scopeType: ScopeType,
+    scopeId: string,
+    excludeUserId?: string
+  ): Promise<PushSubscriptionRecord[]>;
+  deletePushSubscription(endpoint: string): Promise<void>;
+
+  addAuditLog(params: {
+    actorUserId: string | null;
+    actorName: string;
+    action: string;
+    targetLabel: string;
+    details?: string;
+  }): Promise<void>;
+  listAuditLogs(limit?: number): Promise<AuditLogEntry[]>;
 
   createUploadTarget(params: {
     fileName: string;

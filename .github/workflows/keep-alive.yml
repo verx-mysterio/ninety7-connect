@@ -1,0 +1,15 @@
+name: Ninety7 Connect Vacation Keep-Alive
+
+on:
+  schedule:
+    # Pings /api/health every 3 days so free-tier Supabase never pauses during school holidays
+    - cron: "0 6 */3 * *"
+  workflow_dispatch:
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping Ninety7 Connect Health Endpoint
+        if: ${{ vars.APP_KEEPALIVE_URL != '' }}
+        run: curl -fsS "${{ vars.APP_KEEPALIVE_URL }}/api/health"

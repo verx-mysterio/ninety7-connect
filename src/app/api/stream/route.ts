@@ -64,7 +64,11 @@ export async function GET(req: Request) {
           return;
         }
 
-        if (event.type === "item:deleted" || event.type === "item:reacted") {
+        if (
+          event.type === "item:deleted" ||
+          event.type === "item:reacted" ||
+          event.type === "item:pinned"
+        ) {
           const allowed = await store.canAccessScope(
             user.id,
             user.role,

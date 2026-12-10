@@ -3,13 +3,17 @@ import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import type { PermissionKey } from "@/lib/permissions";
 import { ALL_PERMISSION_KEYS, normalizePermissions } from "@/lib/permissions";
 import type {
+  AuditLogEntry,
   CustomRole,
   Device,
   Invite,
   Item,
   ItemReactionSummary,
+  ItemReceipt,
   ItemType,
   ItemWithSender,
+  PushSubscriptionRecord,
+  ReplyPreview,
   Role,
   Room,
   ScopeType,
@@ -26,6 +30,7 @@ import {
 } from "./roles-helper";
 import { generateSecureCode, generateShortCode, sha256 } from "@/lib/crypto";
 import {
+  canonicalDmScopeId,
   sanitizeFileName,
   slugify,
 } from "@/lib/utils";
@@ -129,6 +134,10 @@ export class SupabaseStore implements DataStore {
       slug: String(row.slug),
       description: String(row.description || ""),
       isDefault: Boolean(row.is_default),
+      autoExpireDays:
+        row.auto_expire_days === null || row.auto_expire_days === undefined
+          ? null
+          : Number(row.auto_expire_days),
       createdBy: String(row.created_by),
       createdAt: String(row.created_at),
     };
@@ -275,6 +284,7 @@ export class SupabaseStore implements DataStore {
         slug,
         description: template.description,
         isDefault: template.isDefault,
+        autoExpireDays: null,
         createdBy: userId,
         createdAt: now,
       });
@@ -737,6 +747,7 @@ export class SupabaseStore implements DataStore {
     description: string;
     createdBy: string;
     memberIds?: string[];
+    autoExpireDays?: number | null;
   }): Promise<Room> {
     const now = new Date().toISOString();
     const id = crypto.randomUUID();
@@ -749,7 +760,10 @@ export class SupabaseStore implements DataStore {
       slug = `${baseSlug}-${suffix++}`;
     }
 
-    const { error } = await this.client.from("rooms").insert({
+    const autoExpireDays =
+      params.autoExpireDays && params.autoExpireDays > 0 ? Math.floor(params.autoExpireDays) : null;
+
+    const baseRoom = {
       id,
       name: params.name.trim(),
       slug,
@@ -757,7 +771,16 @@ export class SupabaseStore implements DataStore {
       is_default: false,
       created_by: params.createdBy,
       created_at: now,
+    };
+
+    let { error } = await this.client.from("rooms").insert({
+      ...baseRoom,
+      ...(autoExpireDays ? { auto_expire_days: autoExpireDays } : {}),
     });
+    if (error && String(error.message || "").includes("auto_expire_days")) {
+      const retry = await this.client.from("rooms").insert(baseRoom);
+      error = retry.error;
+    }
     if (error) throw error;
 
     const uniqueMembers = Array.from(new Set([params.createdBy, ...(params.memberIds || [])]));
@@ -771,9 +794,19 @@ export class SupabaseStore implements DataStore {
       slug,
       description: params.description.trim(),
       isDefault: false,
+      autoExpireDays,
       createdBy: params.createdBy,
       createdAt: now,
     };
+  }
+
+  async setRoomAutoExpire(roomId: string, autoExpireDays: number | null): Promise<void> {
+    const days = autoExpireDays && autoExpireDays > 0 ? Math.floor(autoExpireDays) : null;
+    await this.client
+      .from("rooms")
+      .update({ auto_expire_days: days })
+      .eq("id", roomId)
+      .then(undefined, () => {});
   }
 
   async setRoomMembers(roomId: string, userIds: string[]): Promise<void> {
@@ -1116,6 +1149,112 @@ export class SupabaseStore implements DataStore {
     return map;
   }
 
+  private async getReceiptsMapSafe(itemIds: string[]): Promise<Map<string, ItemReceipt[]>> {
+    const map = new Map<string, ItemReceipt[]>();
+    if (itemIds.length === 0) return map;
+    try {
+      const { data, error } = await this.client
+        .from("item_receipts")
+        .select("item_id, user_id, seen_at, downloaded_at, user:users!user_id(name)")
+        .in("item_id", itemIds)
+        .order("seen_at", { ascending: true });
+      if (error || !data) return map;
+      for (const row of data) {
+        const r = row as Record<string, unknown>;
+        const itemId = String(r.item_id);
+        const u = (r.user as Record<string, unknown> | null) || {};
+        let list = map.get(itemId);
+        if (!list) {
+          list = [];
+          map.set(itemId, list);
+        }
+        list.push({
+          userId: String(r.user_id),
+          userName: String(u.name || "Staff"),
+          seenAt: String(r.seen_at),
+          downloadedAt: r.downloaded_at ? String(r.downloaded_at) : null,
+        });
+      }
+    } catch {
+      // Ignore if not migrated yet
+    }
+    return map;
+  }
+
+  private async getReplyPreviewsMapSafe(replyIds: string[]): Promise<Map<string, ReplyPreview>> {
+    const map = new Map<string, ReplyPreview>();
+    const cleanIds = Array.from(new Set(replyIds.filter(Boolean)));
+    if (cleanIds.length === 0) return map;
+    try {
+      const { data, error } = await this.client
+        .from("items")
+        .select("id, item_type, text_content, file_name, sender:users!sender_user_id(name)")
+        .in("id", cleanIds);
+      if (error || !data) return map;
+      for (const row of data) {
+        const r = row as Record<string, unknown>;
+        const sender = (r.sender as Record<string, unknown> | null) || {};
+        const preview = r.text_content
+          ? String(r.text_content).slice(0, 90)
+          : r.file_name
+          ? String(r.file_name)
+          : String(r.item_type);
+        map.set(String(r.id), {
+          id: String(r.id),
+          senderName: String(sender.name || "Staff"),
+          itemType: r.item_type as ItemType,
+          preview,
+        });
+      }
+    } catch {
+      // Ignore
+    }
+    return map;
+  }
+
+  private mapSupabaseItemRow(
+    r: Record<string, unknown>,
+    roles: CustomRole[],
+    reactionsMap: Map<string, ItemReactionSummary[]>,
+    receiptsMap: Map<string, ItemReceipt[]>,
+    replyMap: Map<string, ReplyPreview>
+  ): ItemWithSender {
+    const sender = (r.sender as Record<string, unknown> | null) || {};
+    const device = (r.device as Record<string, unknown> | null) || {};
+    const id = String(r.id);
+    const senderRole = (sender.role as Role) || "staff";
+    const senderCustomRoleId = sender.custom_role_id ? String(sender.custom_role_id) : null;
+    const roleMeta = resolveUserRoleMeta(senderRole, senderCustomRoleId, roles);
+    const replyId = r.reply_to_item_id ? String(r.reply_to_item_id) : null;
+
+    return {
+      id,
+      scopeType: r.scope_type as ScopeType,
+      scopeId: String(r.scope_id),
+      senderUserId: String(r.sender_user_id),
+      senderDeviceId: r.sender_device_id ? String(r.sender_device_id) : null,
+      itemType: r.item_type as ItemType,
+      textContent: r.text_content ? String(r.text_content) : null,
+      fileName: r.file_name ? String(r.file_name) : null,
+      fileSize: r.file_size === null || r.file_size === undefined ? null : Number(r.file_size),
+      mimeType: r.mime_type ? String(r.mime_type) : null,
+      storageKey: r.storage_key ? String(r.storage_key) : null,
+      pinnedAt: r.pinned_at ? String(r.pinned_at) : null,
+      pinnedBy: r.pinned_by ? String(r.pinned_by) : null,
+      replyToItemId: replyId,
+      forwardedFromName: r.forwarded_from_name ? String(r.forwarded_from_name) : null,
+      createdAt: String(r.created_at),
+      senderName: String(sender.name || "Staff"),
+      senderTitle: String(sender.title || "Office Staff"),
+      senderRole,
+      senderRoleName: roleMeta.roleName,
+      senderDeviceLabel: device.label ? String(device.label) : null,
+      reactions: reactionsMap.get(id) || [],
+      receipts: receiptsMap.get(id) || [],
+      replyTo: replyId ? replyMap.get(replyId) || null : null,
+    };
+  }
+
   async listItems(params: {
     scopeType: ScopeType;
     scopeId: string;
@@ -1123,48 +1262,48 @@ export class SupabaseStore implements DataStore {
     query?: string;
     limit?: number;
   }): Promise<ItemWithSender[]> {
-    let q = this.client
-      .from("items")
-      .select("*, sender:users!sender_user_id(name, title), device:devices!sender_device_id(label)")
-      .eq("scope_type", params.scopeType)
-      .eq("scope_id", params.scopeId)
-      .order("created_at", { ascending: false })
-      .limit(Math.min(Math.max(params.limit || 100, 1), 300));
+    const buildSelect = (withCustomRole: boolean) =>
+      withCustomRole
+        ? "*, sender:users!sender_user_id(name, title, role, custom_role_id), device:devices!sender_device_id(label)"
+        : "*, sender:users!sender_user_id(name, title, role), device:devices!sender_device_id(label)";
 
-    if (params.itemType && params.itemType !== "all") {
-      q = q.eq("item_type", params.itemType);
+    const runQuery = async (withCustomRole: boolean) => {
+      let q = this.client
+        .from("items")
+        .select(buildSelect(withCustomRole))
+        .eq("scope_type", params.scopeType)
+        .eq("scope_id", params.scopeId)
+        .order("created_at", { ascending: false })
+        .limit(Math.min(Math.max(params.limit || 100, 1), 300));
+
+      if (params.itemType && params.itemType !== "all") {
+        q = q.eq("item_type", params.itemType);
+      }
+      return q;
+    };
+
+    let { data, error } = await runQuery(true);
+    if (error && String(error.message || "").includes("custom_role_id")) {
+      const retry = await runQuery(false);
+      data = retry.data;
+      error = retry.error;
     }
-
-    const { data, error } = await q;
     if (error) throw error;
 
-    const itemIds = (data || []).map((r) => String((r as Record<string, unknown>).id));
-    const reactionsMap = await this.getReactionsMapSafe(itemIds);
+    const rows = (data || []) as unknown as Array<Record<string, unknown>>;
+    const itemIds = rows.map((r) => String(r.id));
+    const replyIds = rows.map((r) => (r.reply_to_item_id ? String(r.reply_to_item_id) : ""));
 
-    const mapped: ItemWithSender[] = (data || []).map((row) => {
-      const r = row as Record<string, unknown>;
-      const sender = (r.sender as Record<string, unknown> | null) || {};
-      const device = (r.device as Record<string, unknown> | null) || {};
-      const id = String(r.id);
-      return {
-        id,
-        scopeType: r.scope_type as ScopeType,
-        scopeId: String(r.scope_id),
-        senderUserId: String(r.sender_user_id),
-        senderDeviceId: r.sender_device_id ? String(r.sender_device_id) : null,
-        itemType: r.item_type as ItemType,
-        textContent: r.text_content ? String(r.text_content) : null,
-        fileName: r.file_name ? String(r.file_name) : null,
-        fileSize: r.file_size === null || r.file_size === undefined ? null : Number(r.file_size),
-        mimeType: r.mime_type ? String(r.mime_type) : null,
-        storageKey: r.storage_key ? String(r.storage_key) : null,
-        createdAt: String(r.created_at),
-        senderName: String(sender.name || "Staff"),
-        senderTitle: String(sender.title || "Office Staff"),
-        senderDeviceLabel: device.label ? String(device.label) : null,
-        reactions: reactionsMap.get(id) || [],
-      };
-    });
+    const [reactionsMap, receiptsMap, replyMap, roles] = await Promise.all([
+      this.getReactionsMapSafe(itemIds),
+      this.getReceiptsMapSafe(itemIds),
+      this.getReplyPreviewsMapSafe(replyIds),
+      this.getRolesSafe(),
+    ]);
+
+    const mapped = rows.map((r) =>
+      this.mapSupabaseItemRow(r, roles, reactionsMap, receiptsMap, replyMap)
+    );
 
     if (params.query && params.query.trim()) {
       const needle = params.query.trim().toLowerCase();
@@ -1180,41 +1319,42 @@ export class SupabaseStore implements DataStore {
   }
 
   async getItemById(itemId: string): Promise<ItemWithSender | null> {
-    const { data, error } = await this.client
+    let { data, error } = await this.client
       .from("items")
-      .select("*, sender:users!sender_user_id(name, title), device:devices!sender_device_id(label)")
+      .select(
+        "*, sender:users!sender_user_id(name, title, role, custom_role_id), device:devices!sender_device_id(label)"
+      )
       .eq("id", itemId)
       .maybeSingle();
+
+    if (error && String(error.message || "").includes("custom_role_id")) {
+      const retry = await this.client
+        .from("items")
+        .select("*, sender:users!sender_user_id(name, title, role), device:devices!sender_device_id(label)")
+        .eq("id", itemId)
+        .maybeSingle();
+      data = retry.data;
+      error = retry.error;
+    }
     if (error) throw error;
     if (!data) return null;
-    const r = data as Record<string, unknown>;
-    const sender = (r.sender as Record<string, unknown> | null) || {};
-    const device = (r.device as Record<string, unknown> | null) || {};
-    const reactionsMap = await this.getReactionsMapSafe([itemId]);
-    return {
-      id: String(r.id),
-      scopeType: r.scope_type as ScopeType,
-      scopeId: String(r.scope_id),
-      senderUserId: String(r.sender_user_id),
-      senderDeviceId: r.sender_device_id ? String(r.sender_device_id) : null,
-      itemType: r.item_type as ItemType,
-      textContent: r.text_content ? String(r.text_content) : null,
-      fileName: r.file_name ? String(r.file_name) : null,
-      fileSize: r.file_size === null || r.file_size === undefined ? null : Number(r.file_size),
-      mimeType: r.mime_type ? String(r.mime_type) : null,
-      storageKey: r.storage_key ? String(r.storage_key) : null,
-      createdAt: String(r.created_at),
-      senderName: String(sender.name || "Staff"),
-      senderTitle: String(sender.title || "Office Staff"),
-      senderDeviceLabel: device.label ? String(device.label) : null,
-      reactions: reactionsMap.get(itemId) || [],
-    };
+
+    const r = data as unknown as Record<string, unknown>;
+    const replyIds = r.reply_to_item_id ? [String(r.reply_to_item_id)] : [];
+    const [reactionsMap, receiptsMap, replyMap, roles] = await Promise.all([
+      this.getReactionsMapSafe([itemId]),
+      this.getReceiptsMapSafe([itemId]),
+      this.getReplyPreviewsMapSafe(replyIds),
+      this.getRolesSafe(),
+    ]);
+
+    return this.mapSupabaseItemRow(r, roles, reactionsMap, receiptsMap, replyMap);
   }
 
   async createItem(params: CreateItemParams): Promise<ItemWithSender> {
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
-    const { error } = await this.client.from("items").insert({
+    const baseInsert = {
       id,
       scope_type: params.scopeType,
       scope_id: params.scopeId,
@@ -1227,7 +1367,22 @@ export class SupabaseStore implements DataStore {
       mime_type: params.mimeType || null,
       storage_key: params.storageKey || null,
       created_at: now,
+    };
+
+    let { error } = await this.client.from("items").insert({
+      ...baseInsert,
+      ...(params.replyToItemId ? { reply_to_item_id: params.replyToItemId } : {}),
+      ...(params.forwardedFromName ? { forwarded_from_name: params.forwardedFromName } : {}),
     });
+
+    if (
+      error &&
+      (String(error.message || "").includes("reply_to_item_id") ||
+        String(error.message || "").includes("forwarded_from_name"))
+    ) {
+      const retry = await this.client.from("items").insert(baseInsert);
+      error = retry.error;
+    }
     if (error) throw error;
     const created = await this.getItemById(id);
     if (!created) throw new Error("Failed to read created item");
@@ -1240,6 +1395,340 @@ export class SupabaseStore implements DataStore {
     const { error } = await this.client.from("items").delete().eq("id", itemId);
     if (error) throw error;
     return existing;
+  }
+
+  async countStorageKeyRefs(storageKey: string): Promise<number> {
+    const { count } = await this.client
+      .from("items")
+      .select("id", { count: "exact", head: true })
+      .eq("storage_key", storageKey);
+    return Number(count || 0);
+  }
+
+  async toggleItemPin(
+    itemId: string,
+    userId: string
+  ): Promise<{ pinnedAt: string | null; pinnedBy: string | null } | null> {
+    const { data: row } = await this.client
+      .from("items")
+      .select("pinned_at")
+      .eq("id", itemId)
+      .maybeSingle();
+    if (!row) return null;
+    const pinnedAt = row.pinned_at ? null : new Date().toISOString();
+    const pinnedBy = pinnedAt ? userId : null;
+    const { error } = await this.client
+      .from("items")
+      .update({ pinned_at: pinnedAt, pinned_by: pinnedBy })
+      .eq("id", itemId);
+    if (error) throw error;
+    return { pinnedAt, pinnedBy };
+  }
+
+  async forwardItem(params: {
+    itemId: string;
+    targetScopeType: ScopeType;
+    targetScopeId: string;
+    senderUserId: string;
+    senderDeviceId: string;
+  }): Promise<ItemWithSender | null> {
+    const original = await this.getItemById(params.itemId);
+    if (!original) return null;
+    return this.createItem({
+      scopeType: params.targetScopeType,
+      scopeId: params.targetScopeId,
+      senderUserId: params.senderUserId,
+      senderDeviceId: params.senderDeviceId,
+      itemType: original.itemType,
+      textContent: original.textContent,
+      fileName: original.fileName,
+      fileSize: original.fileSize,
+      mimeType: original.mimeType,
+      storageKey: original.storageKey,
+      forwardedFromName: original.forwardedFromName || original.senderName,
+    });
+  }
+
+  async markItemsSeen(itemIds: string[], userId: string): Promise<void> {
+    if (itemIds.length === 0) return;
+    const now = new Date().toISOString();
+    await this.client
+      .from("item_receipts")
+      .upsert(
+        itemIds.map((id) => ({ item_id: id, user_id: userId, seen_at: now })),
+        { onConflict: "item_id,user_id", ignoreDuplicates: true }
+      )
+      .then(undefined, () => {});
+  }
+
+  async markItemDownloaded(itemId: string, userId: string): Promise<void> {
+    const now = new Date().toISOString();
+    await this.client
+      .from("item_receipts")
+      .upsert(
+        { item_id: itemId, user_id: userId, seen_at: now, downloaded_at: now },
+        { onConflict: "item_id,user_id" }
+      )
+      .then(undefined, () => {});
+  }
+
+  async markChannelRead(userId: string, scopeType: ScopeType, scopeId: string): Promise<void> {
+    const now = new Date().toISOString();
+    await this.client
+      .from("channel_reads")
+      .upsert(
+        { user_id: userId, scope_type: scopeType, scope_id: scopeId, last_read_at: now },
+        { onConflict: "user_id,scope_type,scope_id" }
+      )
+      .then(undefined, () => {});
+  }
+
+  async getUnreadCounts(userId: string, role: Role): Promise<Record<string, number>> {
+    const counts: Record<string, number> = {};
+    try {
+      const { data: reads } = await this.client
+        .from("channel_reads")
+        .select("scope_type, scope_id, last_read_at")
+        .eq("user_id", userId);
+      const readMap = new Map<string, string>();
+      for (const r of reads || []) {
+        readMap.set(`${r.scope_type}:${r.scope_id}`, String(r.last_read_at));
+      }
+
+      const [rooms, staff] = await Promise.all([
+        this.listRoomsForUser(userId, role),
+        this.listActiveStaff(),
+      ]);
+
+      await Promise.all([
+        ...rooms.map(async (room) => {
+          const key = `room:${room.id}`;
+          const since = readMap.get(key) || "1970-01-01T00:00:00.000Z";
+          const { count } = await this.client
+            .from("items")
+            .select("id", { count: "exact", head: true })
+            .eq("scope_type", "room")
+            .eq("scope_id", room.id)
+            .gt("created_at", since)
+            .neq("sender_user_id", userId);
+          if (count && count > 0) counts[key] = count;
+        }),
+        ...staff
+          .filter((m) => m.id !== userId)
+          .map(async (m) => {
+            const dmId = canonicalDmScopeId(userId, m.id);
+            const key = `dm:${dmId}`;
+            const since = readMap.get(key) || "1970-01-01T00:00:00.000Z";
+            const { count } = await this.client
+              .from("items")
+              .select("id", { count: "exact", head: true })
+              .eq("scope_type", "dm")
+              .eq("scope_id", dmId)
+              .gt("created_at", since)
+              .neq("sender_user_id", userId);
+            if (count && count > 0) counts[key] = count;
+          }),
+      ]);
+    } catch {
+      // Ignore if not migrated yet
+    }
+    return counts;
+  }
+
+  async listLargestFiles(limit = 30): Promise<
+    Array<{
+      id: string;
+      fileName: string;
+      fileSize: number;
+      scopeType: ScopeType;
+      scopeId: string;
+      senderName: string;
+      createdAt: string;
+      pinnedAt: string | null;
+    }>
+  > {
+    const { data, error } = await this.client
+      .from("items")
+      .select("id, file_name, file_size, scope_type, scope_id, created_at, pinned_at, sender:users!sender_user_id(name)")
+      .not("storage_key", "is", null)
+      .not("file_size", "is", null)
+      .order("file_size", { ascending: false })
+      .limit(limit);
+    if (error || !data) return [];
+    return data.map((row) => {
+      const r = row as Record<string, unknown>;
+      const sender = (r.sender as Record<string, unknown> | null) || {};
+      return {
+        id: String(r.id),
+        fileName: String(r.file_name || "file"),
+        fileSize: Number(r.file_size || 0),
+        scopeType: r.scope_type as ScopeType,
+        scopeId: String(r.scope_id),
+        senderName: String(sender.name || "Staff"),
+        createdAt: String(r.created_at),
+        pinnedAt: r.pinned_at ? String(r.pinned_at) : null,
+      };
+    });
+  }
+
+  async runAutoExpireCleanup(): Promise<number> {
+    let removed = 0;
+    try {
+      const { data: rooms } = await this.client
+        .from("rooms")
+        .select("id, auto_expire_days")
+        .not("auto_expire_days", "is", null)
+        .gt("auto_expire_days", 0);
+
+      for (const room of rooms || []) {
+        const days = Number(room.auto_expire_days);
+        const cutoff = new Date(Date.now() - days * 86400 * 1000).toISOString();
+        const { data: expired } = await this.client
+          .from("items")
+          .select("id, storage_key")
+          .eq("scope_type", "room")
+          .eq("scope_id", String(room.id))
+          .is("pinned_at", null)
+          .lt("created_at", cutoff);
+
+        for (const item of expired || []) {
+          await this.client.from("items").delete().eq("id", String(item.id));
+          removed++;
+          if (item.storage_key) {
+            const refs = await this.countStorageKeyRefs(String(item.storage_key));
+            if (refs === 0) {
+              await this.deleteStoredFile(String(item.storage_key));
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore if not migrated yet
+    }
+    return removed;
+  }
+
+  async savePushSubscription(params: {
+    userId: string;
+    deviceId: string;
+    endpoint: string;
+    p256dh: string;
+    auth: string;
+  }): Promise<void> {
+    await this.client
+      .from("push_subscriptions")
+      .upsert(
+        {
+          id: crypto.randomUUID(),
+          user_id: params.userId,
+          device_id: params.deviceId,
+          endpoint: params.endpoint,
+          p256dh: params.p256dh,
+          auth: params.auth,
+          created_at: new Date().toISOString(),
+        },
+        { onConflict: "endpoint" }
+      )
+      .then(undefined, () => {});
+  }
+
+  async listPushSubscriptionsForScope(
+    scopeType: ScopeType,
+    scopeId: string,
+    excludeUserId?: string
+  ): Promise<PushSubscriptionRecord[]> {
+    try {
+      let userIds: string[] = [];
+      if (scopeType === "personal") {
+        userIds = [scopeId];
+      } else if (scopeType === "dm") {
+        userIds = scopeId.split("__").filter((u) => u && u !== excludeUserId);
+      } else if (scopeType === "room") {
+        const [memRes, admRes] = await Promise.all([
+          this.client.from("room_members").select("user_id").eq("room_id", scopeId),
+          this.client.from("users").select("id").eq("role", "admin").eq("status", "active"),
+        ]);
+        userIds = Array.from(
+          new Set([
+            ...(memRes.data || []).map((m) => String(m.user_id)),
+            ...(admRes.data || []).map((a) => String(a.id)),
+          ])
+        ).filter((u) => u !== excludeUserId);
+      }
+      if (userIds.length === 0) return [];
+      const { data } = await this.client
+        .from("push_subscriptions")
+        .select("*, device:devices!device_id(revoked_at)")
+        .in("user_id", userIds);
+
+      return (data || [])
+        .filter((r) => {
+          const dev = (r as Record<string, unknown>).device as Record<string, unknown> | null;
+          return !dev?.revoked_at;
+        })
+        .map((r) => ({
+          id: String(r.id),
+          userId: String(r.user_id),
+          deviceId: String(r.device_id),
+          endpoint: String(r.endpoint),
+          p256dh: String(r.p256dh),
+          auth: String(r.auth),
+          createdAt: String(r.created_at),
+        }));
+    } catch {
+      return [];
+    }
+  }
+
+  async deletePushSubscription(endpoint: string): Promise<void> {
+    await this.client
+      .from("push_subscriptions")
+      .delete()
+      .eq("endpoint", endpoint)
+      .then(undefined, () => {});
+  }
+
+  async addAuditLog(params: {
+    actorUserId: string | null;
+    actorName: string;
+    action: string;
+    targetLabel: string;
+    details?: string;
+  }): Promise<void> {
+    await this.client
+      .from("audit_logs")
+      .insert({
+        id: crypto.randomUUID(),
+        actor_user_id: params.actorUserId,
+        actor_name: params.actorName,
+        action: params.action,
+        target_label: params.targetLabel,
+        details: params.details || "",
+        created_at: new Date().toISOString(),
+      })
+      .then(undefined, () => {});
+  }
+
+  async listAuditLogs(limit = 60): Promise<AuditLogEntry[]> {
+    try {
+      const { data, error } = await this.client
+        .from("audit_logs")
+        .select("*")
+        .order("created_at", { ascending: false })
+        .limit(limit);
+      if (error || !data) return [];
+      return data.map((r) => ({
+        id: String(r.id),
+        actorUserId: r.actor_user_id ? String(r.actor_user_id) : null,
+        actorName: String(r.actor_name),
+        action: String(r.action),
+        targetLabel: String(r.target_label),
+        details: String(r.details || ""),
+        createdAt: String(r.created_at),
+      }));
+    } catch {
+      return [];
+    }
   }
 
   async toggleReaction(params: {

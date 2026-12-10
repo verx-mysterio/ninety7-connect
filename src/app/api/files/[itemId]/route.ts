@@ -30,6 +30,12 @@ export async function GET(
     return NextResponse.json({ error: "Access denied." }, { status: 403 });
   }
 
+  const { searchParams } = new URL(req.url);
+  const forceDownload = searchParams.get("download") === "1";
+  if (forceDownload && item.senderUserId !== auth.session.user.id) {
+    await store.markItemDownloaded(item.id, auth.session.user.id);
+  }
+
   const target = await store.getFileReadTarget(item.storageKey, item.fileName || "file");
   if (target.mode === "signed_url") {
     return NextResponse.redirect(target.url);
@@ -42,8 +48,6 @@ export async function GET(
     return NextResponse.json({ error: "Stored file is missing." }, { status: 404 });
   }
 
-  const { searchParams } = new URL(req.url);
-  const forceDownload = searchParams.get("download") === "1";
   const fileName = item.fileName || "shared-file";
   const mimeType = item.mimeType || "application/octet-stream";
   const disposition = forceDownload ? "attachment" : "inline";

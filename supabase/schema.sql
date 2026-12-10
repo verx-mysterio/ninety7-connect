@@ -52,9 +52,12 @@ create table if not exists rooms (
   slug text not null unique,
   description text not null default '',
   is_default boolean not null default false,
+  auto_expire_days integer,
   created_by text not null references users(id),
   created_at timestamptz not null default now()
 );
+
+alter table rooms add column if not exists auto_expire_days integer;
 
 create table if not exists room_members (
   room_id text not null references rooms(id) on delete cascade,
@@ -90,14 +93,24 @@ create table if not exists items (
   scope_id text not null,
   sender_user_id text not null references users(id) on delete cascade,
   sender_device_id text references devices(id) on delete set null,
-  item_type text not null check (item_type in ('text', 'image', 'video', 'pdf', 'file')),
+  item_type text not null,
   text_content text,
   file_name text,
   file_size bigint,
   mime_type text,
   storage_key text,
+  pinned_at timestamptz,
+  pinned_by text,
+  reply_to_item_id text,
+  forwarded_from_name text,
   created_at timestamptz not null default now()
 );
+
+alter table items drop constraint if exists items_item_type_check;
+alter table items add column if not exists pinned_at timestamptz;
+alter table items add column if not exists pinned_by text;
+alter table items add column if not exists reply_to_item_id text;
+alter table items add column if not exists forwarded_from_name text;
 
 create index if not exists idx_items_scope_created on items(scope_type, scope_id, created_at desc);
 
@@ -111,11 +124,51 @@ create table if not exists item_reactions (
 
 create index if not exists idx_item_reactions_item_id on item_reactions(item_id);
 
+create table if not exists item_receipts (
+  item_id text not null references items(id) on delete cascade,
+  user_id text not null references users(id) on delete cascade,
+  seen_at timestamptz not null default now(),
+  downloaded_at timestamptz,
+  primary key (item_id, user_id)
+);
+
+create index if not exists idx_item_receipts_item_id on item_receipts(item_id);
+
+create table if not exists channel_reads (
+  user_id text not null references users(id) on delete cascade,
+  scope_type text not null,
+  scope_id text not null,
+  last_read_at timestamptz not null default now(),
+  primary key (user_id, scope_type, scope_id)
+);
+
+create table if not exists push_subscriptions (
+  id text primary key,
+  user_id text not null references users(id) on delete cascade,
+  device_id text not null references devices(id) on delete cascade,
+  endpoint text not null unique,
+  p256dh text not null,
+  auth text not null,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists audit_logs (
+  id text primary key,
+  actor_user_id text,
+  actor_name text not null,
+  action text not null,
+  target_label text not null,
+  details text not null default '',
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_audit_logs_created on audit_logs(created_at desc);
+
 -- Ensure service_role has full access and keep tables private from public anon access
 grant usage on schema public to service_role;
 grant all on all tables in schema public to service_role;
 
--- Create private storage bucket for shared files (videos, photos, PDFs, docs)
+-- Create private storage bucket for shared files (videos, photos, PDFs, docs, voice)
 insert into storage.buckets (id, name, public)
 values ('ninety7-files', 'ninety7-files', false)
 on conflict (id) do nothing;
