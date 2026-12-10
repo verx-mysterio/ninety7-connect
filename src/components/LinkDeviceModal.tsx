@@ -22,6 +22,7 @@ export function LinkDeviceModal({
 }: LinkDeviceModalProps) {
   const [invite, setInvite] = useState<Invite | null>(null);
   const [loading, setLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editLabel, setEditLabel] = useState("");
@@ -30,12 +31,18 @@ export function LinkDeviceModal({
 
   const generateLink = async () => {
     setLoading(true);
+    setErrorMsg(null);
     try {
       const res = await fetch("/api/devices/link", { method: "POST" });
       if (res.ok) {
         const data = (await res.json()) as { invite: Invite };
         setInvite(data.invite);
+      } else {
+        const err = await res.json().catch(() => ({}));
+        setErrorMsg(err.error || `Failed to generate QR (${res.status})`);
       }
+    } catch {
+      setErrorMsg("Network error while creating device pairing code.");
     } finally {
       setLoading(false);
     }
@@ -200,6 +207,12 @@ export function LinkDeviceModal({
               {loading ? "Creating..." : invite ? "New QR" : "Generate QR"}
             </button>
           </div>
+
+          {errorMsg && (
+            <div className="mt-3 rounded-xl bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:bg-rose-950/50 dark:text-rose-300">
+              {errorMsg}
+            </div>
+          )}
 
           {invite && (
             <div className="mt-4 flex flex-col items-center gap-3 rounded-xl bg-white p-4 shadow-xs dark:bg-slate-900 sm:flex-row">

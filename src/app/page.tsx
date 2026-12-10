@@ -3,7 +3,7 @@
 import { AlertTriangle, ArrowRight, KeyRound, Lock, RefreshCw, School, ShieldCheck } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
-import { PinLockScreen } from "@/components/PinModal";
+import { PinLockScreen, getLocalPinKey } from "@/components/PinModal";
 import { WorkspaceApp } from "@/components/WorkspaceApp";
 import type { BootstrapPayload } from "@/lib/types";
 
@@ -54,8 +54,12 @@ export default function HomePage() {
         setBootstrap(payload);
         if (payload.revoked) setRevokedNow(true);
         if (payload.user) {
+          const hasAnyPin =
+            Boolean(payload.user.hasPin) ||
+            Boolean(localStorage.getItem(getLocalPinKey(payload.user.id)));
+          payload.user.hasPin = hasAnyPin;
           const unlockKey = `n97_pin_unlocked_${payload.user.id}`;
-          if (!payload.user.hasPin || sessionStorage.getItem(unlockKey) === "1") {
+          if (!hasAnyPin || sessionStorage.getItem(unlockKey) === "1") {
             setPinUnlocked(true);
           } else {
             setPinUnlocked(false);
@@ -324,6 +328,7 @@ export default function HomePage() {
   if (bootstrap.user?.hasPin && !pinUnlocked) {
     return (
       <PinLockScreen
+        userId={bootstrap.user.id}
         userName={bootstrap.user.name}
         schoolName={bootstrap.workspace?.schoolName || "Ninety7 Connect"}
         onUnlocked={() => {

@@ -649,19 +649,22 @@ export class LocalStore implements DataStore {
     return this.getUserById(userId);
   }
 
-  async setUserPin(userId: string, pinHash: string | null): Promise<boolean> {
+  async setUserPin(userId: string, pinHash: string | null): Promise<{ persistedToDb: boolean }> {
     const res = this.db
       .prepare("update users set pin_hash = ? where id = ?")
       .run(pinHash, userId);
-    return res.changes > 0;
+    return { persistedToDb: res.changes > 0 };
   }
 
-  async verifyUserPin(userId: string, pinHash: string): Promise<boolean> {
+  async verifyUserPin(
+    userId: string,
+    pinHash: string
+  ): Promise<{ valid: boolean; persistedToDb: boolean }> {
     const row = this.db
       .prepare("select pin_hash from users where id = ? and status = 'active'")
       .get(userId) as Record<string, unknown> | undefined;
-    if (!row || !row.pin_hash) return false;
-    return String(row.pin_hash) === pinHash;
+    if (!row || !row.pin_hash) return { valid: false, persistedToDb: true };
+    return { valid: String(row.pin_hash) === pinHash, persistedToDb: true };
   }
 
   async getStorageUsage(): Promise<StorageUsage> {

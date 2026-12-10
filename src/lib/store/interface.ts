@@ -84,8 +84,8 @@ export interface DataStore {
     userId: string,
     params: { role: Role; customRoleId: string | null }
   ): Promise<User | null>;
-  setUserPin(userId: string, pinHash: string | null): Promise<boolean>;
-  verifyUserPin(userId: string, pinHash: string): Promise<boolean>;
+  setUserPin(userId: string, pinHash: string | null): Promise<{ persistedToDb: boolean }>;
+  verifyUserPin(userId: string, pinHash: string): Promise<{ valid: boolean; persistedToDb: boolean }>;
   getStorageUsage(): Promise<StorageUsage>;
 
   listRoles(): Promise<CustomRole[]>;

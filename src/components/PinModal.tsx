@@ -3,13 +3,31 @@
 import { Delete, KeyRound, Lock, ShieldCheck, Unlock, X } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 
+export async function clientHashPin(userId: string, pin: string): Promise<string> {
+  const bytes = new TextEncoder().encode(`n97_pin:${userId}:${pin}`);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+export function getLocalPinKey(userId: string): string {
+  return `n97_local_pin_${userId}`;
+}
+
 interface PinLockScreenProps {
+  userId: string;
   userName: string;
   schoolName: string;
   onUnlocked: () => void;
 }
 
-export function PinLockScreen({ userName, schoolName, onUnlocked }: PinLockScreenProps) {
+export function PinLockScreen({
+  userId,
+  userName,
+  schoolName,
+  onUnlocked,
+}: PinLockScreenProps) {
   const [pin, setPin] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
@@ -25,12 +43,27 @@ export function PinLockScreen({ userName, schoolName, onUnlocked }: PinLockScree
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ action: "verify", pin: digits }),
         });
-        if (res.ok) {
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          fallbackLocal?: boolean;
+          error?: string;
+        };
+
+        if (res.ok && data.ok) {
           onUnlocked();
           return;
         }
-        const err = await res.json().catch(() => ({}));
-        setError(err.error || "Incorrect 4-digit PIN");
+
+        if (data.fallbackLocal) {
+          const saved = localStorage.getItem(getLocalPinKey(userId));
+          const entered = await clientHashPin(userId, digits);
+          if (saved && saved === entered) {
+            onUnlocked();
+            return;
+          }
+        }
+
+        setError(data.error || "Incorrect 4-digit PIN");
         setPin("");
         setShake(true);
         setTimeout(() => setShake(false), 400);
@@ -38,7 +71,7 @@ export function PinLockScreen({ userName, schoolName, onUnlocked }: PinLockScree
         setChecking(false);
       }
     },
-    [onUnlocked]
+    [onUnlocked, userId]
   );
 
   const pressDigit = useCallback(
@@ -137,9 +170,7 @@ export function PinLockScreen({ userName, schoolName, onUnlocked }: PinLockScree
           })}
         </div>
 
-        {checking && (
-          <div className="mt-4 text-xs text-[#00a884]">Verifying PIN...</div>
-        )}
+        {checking && <div className="mt-4 text-xs text-[#00a884]">Verifying PIN...</div>}
       </div>
     </div>
   );
@@ -147,6 +178,7 @@ export function PinLockScreen({ userName, schoolName, onUnlocked }: PinLockScree
 
 interface PinSettingsModalProps {
   open: boolean;
+  userId: string;
   hasPin: boolean;
   onClose: () => void;
   onUpdated: () => Promise<void>;
@@ -156,6 +188,7 @@ interface PinSettingsModalProps {
 
 export function PinSettingsModal({
   open,
+  userId,
   hasPin,
   onClose,
   onUpdated,
@@ -191,6 +224,17 @@ export function PinSettingsModal({
       return;
     }
 
+    if (hasPin) {
+      const localSaved = localStorage.getItem(getLocalPinKey(userId));
+      if (localSaved) {
+        const curHash = await clientHashPin(userId, currentPin);
+        if (curHash !== localSaved) {
+          setError("Current PIN is incorrect.");
+          return;
+        }
+      }
+    }
+
     setSaving(true);
     try {
       const res = await fetch("/api/pin", {
@@ -202,10 +246,21 @@ export function PinSettingsModal({
           currentPin: hasPin ? currentPin : undefined,
         }),
       });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        storage?: "server" | "device_local";
+        error?: string;
+      };
       if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.error || "Could not save PIN");
+        throw new Error(data.error || "Could not save PIN");
       }
+
+      if (data.storage === "device_local") {
+        localStorage.setItem(getLocalPinKey(userId), await clientHashPin(userId, newPin));
+      } else {
+        localStorage.removeItem(getLocalPinKey(userId));
+      }
+
       await onUpdated();
       onNotify(hasPin ? "4-digit PIN updated" : "4-digit PIN lock enabled");
       onClose();
@@ -222,6 +277,15 @@ export function PinSettingsModal({
       setError("Enter your current 4-digit PIN to disable PIN lock.");
       return;
     }
+    const localSaved = localStorage.getItem(getLocalPinKey(userId));
+    if (localSaved) {
+      const curHash = await clientHashPin(userId, currentPin);
+      if (curHash !== localSaved) {
+        setError("Current PIN is incorrect.");
+        return;
+      }
+    }
+
     setSaving(true);
     try {
       const res = await fetch("/api/pin", {
@@ -229,10 +293,11 @@ export function PinSettingsModal({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action: "remove", currentPin }),
       });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.error || "Could not remove PIN");
+        throw new Error(data.error || "Could not remove PIN");
       }
+      localStorage.removeItem(getLocalPinKey(userId));
       await onUpdated();
       onNotify("4-digit PIN lock disabled");
       onClose();

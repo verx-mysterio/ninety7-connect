@@ -26,11 +26,14 @@ export async function POST(req: Request) {
     if (!/^\d{4}$/.test(pin)) {
       return NextResponse.json({ ok: false, error: "Enter a 4-digit PIN." }, { status: 400 });
     }
-    const valid = await store.verifyUserPin(user.id, hashPin(user.id, pin));
-    if (!valid) {
+    const res = await store.verifyUserPin(user.id, hashPin(user.id, pin));
+    if (!res.persistedToDb) {
+      return NextResponse.json({ ok: false, fallbackLocal: true });
+    }
+    if (!res.valid) {
       return NextResponse.json({ ok: false, error: "Incorrect 4-digit PIN." }, { status: 401 });
     }
-    return NextResponse.json({ ok: true });
+    return NextResponse.json({ ok: true, storage: "server" });
   }
 
   if (action === "set") {
@@ -40,25 +43,33 @@ export async function POST(req: Request) {
     }
     if (user.hasPin) {
       const currentPin = String(body.currentPin || "").trim();
-      const valid = await store.verifyUserPin(user.id, hashPin(user.id, currentPin));
-      if (!valid) {
+      const check = await store.verifyUserPin(user.id, hashPin(user.id, currentPin));
+      if (check.persistedToDb && !check.valid) {
         return NextResponse.json({ error: "Current PIN is incorrect." }, { status: 401 });
       }
     }
-    await store.setUserPin(user.id, hashPin(user.id, pin));
-    return NextResponse.json({ ok: true, hasPin: true });
+    const saved = await store.setUserPin(user.id, hashPin(user.id, pin));
+    return NextResponse.json({
+      ok: true,
+      hasPin: true,
+      storage: saved.persistedToDb ? "server" : "device_local",
+    });
   }
 
   if (action === "remove") {
     if (user.hasPin) {
       const currentPin = String(body.currentPin || "").trim();
-      const valid = await store.verifyUserPin(user.id, hashPin(user.id, currentPin));
-      if (!valid) {
+      const check = await store.verifyUserPin(user.id, hashPin(user.id, currentPin));
+      if (check.persistedToDb && !check.valid) {
         return NextResponse.json({ error: "Current PIN is incorrect." }, { status: 401 });
       }
     }
-    await store.setUserPin(user.id, null);
-    return NextResponse.json({ ok: true, hasPin: false });
+    const saved = await store.setUserPin(user.id, null);
+    return NextResponse.json({
+      ok: true,
+      hasPin: false,
+      storage: saved.persistedToDb ? "server" : "device_local",
+    });
   }
 
   return NextResponse.json({ error: "Invalid PIN action." }, { status: 400 });

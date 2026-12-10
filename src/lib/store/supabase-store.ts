@@ -474,25 +474,52 @@ export class SupabaseStore implements DataStore {
     return this.mapUser(data as Record<string, unknown>, roles);
   }
 
-  async setUserPin(userId: string, pinHash: string | null): Promise<boolean> {
+  async setUserPin(
+    userId: string,
+    pinHash: string | null
+  ): Promise<{ persistedToDb: boolean }> {
     const { data, error } = await this.client
       .from("users")
       .update({ pin_hash: pinHash })
       .eq("id", userId)
       .select("id");
-    if (error) throw error;
-    return Boolean(data && data.length > 0);
+    if (error) {
+      const msg = String(error.message || "");
+      if (
+        error.code === "PGRST204" ||
+        error.code === "42703" ||
+        msg.includes("pin_hash")
+      ) {
+        return { persistedToDb: false };
+      }
+      throw error;
+    }
+    return { persistedToDb: Boolean(data && data.length > 0) };
   }
 
-  async verifyUserPin(userId: string, pinHash: string): Promise<boolean> {
+  async verifyUserPin(
+    userId: string,
+    pinHash: string
+  ): Promise<{ valid: boolean; persistedToDb: boolean }> {
     const { data, error } = await this.client
       .from("users")
       .select("pin_hash")
       .eq("id", userId)
       .eq("status", "active")
       .maybeSingle();
-    if (error || !data || !data.pin_hash) return false;
-    return String(data.pin_hash) === pinHash;
+    if (error) {
+      const msg = String(error.message || "");
+      if (
+        error.code === "PGRST204" ||
+        error.code === "42703" ||
+        msg.includes("pin_hash")
+      ) {
+        return { valid: false, persistedToDb: false };
+      }
+      return { valid: false, persistedToDb: true };
+    }
+    if (!data || !data.pin_hash) return { valid: false, persistedToDb: true };
+    return { valid: String(data.pin_hash) === pinHash, persistedToDb: true };
   }
 
   async getStorageUsage(): Promise<StorageUsage> {
@@ -827,13 +854,12 @@ export class SupabaseStore implements DataStore {
         ? new Date(now.getTime() + params.expiresInHours * 3600 * 1000).toISOString()
         : null;
 
-    const { error } = await this.client.from("invites").insert({
+    const baseInsert = {
       id,
       code,
       kind: params.kind,
       label: params.label.trim(),
       role: params.role,
-      custom_role_id: params.customRoleId || null,
       target_user_id: params.targetUserId || null,
       room_ids: params.roomIds || [],
       max_uses: params.maxUses,
@@ -841,7 +867,23 @@ export class SupabaseStore implements DataStore {
       expires_at: expiresAt,
       created_by: params.createdBy,
       created_at: now.toISOString(),
+    };
+
+    let { error } = await this.client.from("invites").insert({
+      ...baseInsert,
+      ...(params.customRoleId ? { custom_role_id: params.customRoleId } : {}),
     });
+
+    if (
+      error &&
+      (error.code === "PGRST204" ||
+        error.code === "42703" ||
+        error.code === "23503" ||
+        String(error.message || "").includes("custom_role_id"))
+    ) {
+      const retry = await this.client.from("invites").insert(baseInsert);
+      error = retry.error;
+    }
     if (error) throw error;
 
     return {
@@ -948,15 +990,28 @@ export class SupabaseStore implements DataStore {
       if (!cleanName) return { ok: false, error: "Please enter your name." };
       const userId = crypto.randomUUID();
       const cleanTitle = (params.title || "").trim() || "Office Staff";
-      const { error: uErr } = await this.client.from("users").insert({
+      const baseUserInsert = {
         id: userId,
         name: cleanName,
         role: invite.role,
-        custom_role_id: invite.customRoleId || null,
         title: cleanTitle,
         status: "active",
         created_at: now,
+      };
+      let { error: uErr } = await this.client.from("users").insert({
+        ...baseUserInsert,
+        ...(invite.customRoleId ? { custom_role_id: invite.customRoleId } : {}),
       });
+      if (
+        uErr &&
+        (uErr.code === "PGRST204" ||
+          uErr.code === "42703" ||
+          uErr.code === "23503" ||
+          String(uErr.message || "").includes("custom_role_id"))
+      ) {
+        const retry = await this.client.from("users").insert(baseUserInsert);
+        uErr = retry.error;
+      }
       if (uErr) throw uErr;
 
       const { data: defaultRooms } = await this.client.from("rooms").select("id").eq("is_default", true);

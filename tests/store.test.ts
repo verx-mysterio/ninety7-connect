@@ -316,8 +316,14 @@ describe("Ninety7 Connect LocalStore & Auth Lifecycle", () => {
 
     const pinHash = sha256("n97_pin:1234");
     await store.setUserPin(setup.user.id, pinHash);
-    expect(await store.verifyUserPin(setup.user.id, pinHash)).toBe(true);
-    expect(await store.verifyUserPin(setup.user.id, sha256("n97_pin:0000"))).toBe(false);
+    expect(await store.verifyUserPin(setup.user.id, pinHash)).toEqual({
+      valid: true,
+      persistedToDb: true,
+    });
+    expect(await store.verifyUserPin(setup.user.id, sha256("n97_pin:0000"))).toEqual({
+      valid: false,
+      persistedToDb: true,
+    });
 
     const userWithPin = await store.getUserById(setup.user.id);
     expect(userWithPin?.hasPin).toBe(true);
