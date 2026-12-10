@@ -31,6 +31,7 @@ export interface User {
   permissions: PermissionKey[];
   title: string;
   status: UserStatus;
+  hasPin?: boolean;
   createdAt: string;
   revokedAt: string | null;
 }
@@ -72,6 +73,13 @@ export interface Invite {
   createdAt: string;
 }
 
+export interface ItemReactionSummary {
+  reaction: string;
+  count: number;
+  userIds: string[];
+  userNames: string[];
+}
+
 export interface Item {
   id: string;
   scopeType: ScopeType;
@@ -91,6 +99,14 @@ export interface ItemWithSender extends Item {
   senderName: string;
   senderTitle: string;
   senderDeviceLabel: string | null;
+  reactions: ItemReactionSummary[];
+}
+
+export interface StorageUsage {
+  usedBytes: number;
+  quotaBytes: number;
+  remainingBytes: number;
+  remainingPercent: number;
 }
 
 export interface StaffWithDevices extends User {
@@ -109,6 +125,7 @@ export interface BootstrapPayload {
   authenticated: boolean;
   revoked?: boolean;
   storageMode: "local" | "supabase";
+  storageUsage: StorageUsage | null;
   workspace: Workspace | null;
   user: User | null;
   device: Device | null;
@@ -120,6 +137,13 @@ export interface BootstrapPayload {
 export type RealtimeEvent =
   | { type: "connected"; deviceId: string; userId: string }
   | { type: "item:created"; item: ItemWithSender }
+  | {
+      type: "item:reacted";
+      itemId: string;
+      scopeType: ScopeType;
+      scopeId: string;
+      reactions: ItemReactionSummary[];
+    }
   | { type: "item:deleted"; itemId: string; scopeType: ScopeType; scopeId: string }
   | { type: "device:revoked"; deviceId: string; userId: string }
   | { type: "user:revoked"; userId: string }

@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  ArrowLeft,
   Bell,
   BellOff,
   Check,
@@ -12,23 +13,25 @@ import {
   File as FileIcon,
   FileText,
   Film,
+  Flame,
+  HardDrive,
   Hash,
   Image as ImageIcon,
   Laptop,
+  Loader2,
   Lock,
-  Menu,
+  MessageSquarePlus,
   Moon,
   Paperclip,
   QrCode,
+  RefreshCw,
   Search,
   Send,
   Shield,
   Smartphone,
-  Sparkles,
   Sun,
   Trash2,
   UploadCloud,
-  User as UserIcon,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -44,12 +47,14 @@ import type {
 import { canonicalDmScopeId, extractUrls, formatBytes } from "@/lib/utils";
 import { AdminPanel } from "./AdminPanel";
 import { LinkDeviceModal } from "./LinkDeviceModal";
+import { PinSettingsModal } from "./PinModal";
 import { PreviewModal } from "./PreviewModal";
 
 interface WorkspaceAppProps {
   bootstrap: BootstrapPayload;
   onRefreshBootstrap: () => Promise<void>;
   onRevoked: () => void;
+  onLockNow: () => void;
 }
 
 type ActiveChannel = {
@@ -66,33 +71,29 @@ interface BeforeInstallPromptEvent extends Event {
   userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
 }
 
-const ITEM_BADGE_MAP: Record<ItemType, { label: string; cls: string }> = {
-  text: {
-    label: "Text",
-    cls: "bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300",
-  },
-  image: {
-    label: "Photo",
-    cls: "bg-sky-50 text-sky-700 dark:bg-sky-950/60 dark:text-sky-300",
-  },
-  video: {
-    label: "Video",
-    cls: "bg-purple-50 text-purple-700 dark:bg-purple-950/60 dark:text-purple-300",
-  },
-  pdf: {
-    label: "PDF",
-    cls: "bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300",
-  },
-  file: {
-    label: "File",
-    cls: "bg-amber-50 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300",
-  },
-};
+const AVATAR_COLORS = [
+  "bg-emerald-500",
+  "bg-sky-500",
+  "bg-indigo-500",
+  "bg-amber-500",
+  "bg-rose-500",
+  "bg-violet-500",
+  "bg-teal-500",
+];
+
+function avatarColorFor(id: string): string {
+  let hash = 0;
+  for (let i = 0; i < id.length; i++) {
+    hash = (hash * 31 + id.charCodeAt(i)) >>> 0;
+  }
+  return AVATAR_COLORS[hash % AVATAR_COLORS.length];
+}
 
 export function WorkspaceApp({
   bootstrap,
   onRefreshBootstrap,
   onRevoked,
+  onLockNow,
 }: WorkspaceAppProps) {
   const user = bootstrap.user!;
   const device = bootstrap.device!;
@@ -110,8 +111,11 @@ export function WorkspaceApp({
   const showAdminConsole =
     user.role === "admin" || hasAnyAdminPermission(user.permissions || []);
 
-  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [mobileView, setMobileView] = useState<"list" | "chat">("list");
   const [darkMode, setDarkMode] = useState(false);
+  const [chatListQuery, setChatListQuery] = useState("");
+  const [showInChatSearch, setShowInChatSearch] = useState(false);
+
   const [channel, setChannel] = useState<ActiveChannel>({
     scopeType: "personal",
     scopeId: user.id,
@@ -121,8 +125,16 @@ export function WorkspaceApp({
 
   const [items, setItems] = useState<ItemWithSender[]>([]);
   const [loadingItems, setLoadingItems] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [typeFilter, setTypeFilter] = useState<FilterChip>("all");
+
+  // Pull-to-refresh gesture state
+  const [pullDistance, setPullDistance] = useState(0);
+  const pullStartYRef = useRef<number | null>(null);
+  const mousePullingRef = useRef(false);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
 
   const [composerText, setComposerText] = useState("");
   const [sending, setSending] = useState(false);
@@ -135,6 +147,7 @@ export function WorkspaceApp({
   const [previewItem, setPreviewItem] = useState<ItemWithSender | null>(null);
   const [devicesModalOpen, setDevicesModalOpen] = useState(false);
   const [adminModalOpen, setAdminModalOpen] = useState(false);
+  const [pinModalOpen, setPinModalOpen] = useState(false);
   const [sseConnected, setSseConnected] = useState(false);
 
   const [alertsEnabled, setAlertsEnabled] = useState(false);
@@ -167,7 +180,6 @@ export function WorkspaceApp({
     localStorage.setItem("n97_theme", next ? "dark" : "light");
   };
 
-  // Fallback to My Devices if the currently open room was deleted
   useEffect(() => {
     if (
       channel.scopeType === "room" &&
@@ -205,7 +217,7 @@ export function WorkspaceApp({
           itemType: filter,
           q: query,
         });
-        const res = await fetch(`/api/items?${params.toString()}`);
+        const res = await fetch(`/api/items?${params.toString()}`, { cache: "no-store" });
         if (res.status === 401) {
           const err = await res.json().catch(() => ({}));
           if (err.revoked) {
@@ -228,10 +240,26 @@ export function WorkspaceApp({
     fetchItems(channel, typeFilter, searchQuery);
   }, [channel, typeFilter, searchQuery, fetchItems]);
 
-  // Realtime SSE connection for instant cross-network updates & instant admin revocation
+  // Manual / Pull-to-Refresh handler with proper buffering spinner
+  const triggerRefresh = useCallback(async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      await Promise.all([
+        fetchItems(channelRef.current, typeFilter, searchQuery, true),
+        onRefreshBootstrap(),
+        new Promise((r) => setTimeout(r, 450)),
+      ]);
+      showToast("Refreshed");
+    } finally {
+      setRefreshing(false);
+      setPullDistance(0);
+    }
+  }, [fetchItems, onRefreshBootstrap, refreshing, searchQuery, showToast, typeFilter]);
+
+  // Realtime SSE stream (no automatic polling loop!)
   useEffect(() => {
     const source = new EventSource("/api/stream");
-
     source.onopen = () => setSseConnected(true);
     source.onerror = () => setSseConnected(false);
 
@@ -252,10 +280,6 @@ export function WorkspaceApp({
           onRevoked();
           return;
         }
-        if (event.type === "workspace:updated") {
-          onRefreshBootstrap();
-          return;
-        }
         if (event.type === "item:created") {
           const cur = channelRef.current;
           if (
@@ -266,7 +290,6 @@ export function WorkspaceApp({
               prev.some((i) => i.id === event.item.id) ? prev : [event.item, ...prev]
             );
           }
-
           if (
             alertsRef.current &&
             event.item.senderDeviceId !== device.id &&
@@ -280,6 +303,17 @@ export function WorkspaceApp({
               body,
               icon: "/icon-192.png",
             });
+          }
+          return;
+        }
+        if (event.type === "item:reacted") {
+          const cur = channelRef.current;
+          if (event.scopeType === cur.scopeType && event.scopeId === cur.scopeId) {
+            setItems((prev) =>
+              prev.map((i) =>
+                i.id === event.itemId ? { ...i, reactions: event.reactions } : i
+              )
+            );
           }
           return;
         }
@@ -298,40 +332,120 @@ export function WorkspaceApp({
       source.close();
       setSseConnected(false);
     };
-  }, [device.id, user.id, onRefreshBootstrap, onRevoked]);
+  }, [device.id, user.id, onRevoked]);
 
-  // Refresh when tab regains focus (helps on mobile wake-up / network switch)
-  useEffect(() => {
-    const onVisible = () => {
-      if (document.visibilityState === "visible") {
-        fetchItems(channelRef.current, typeFilter, searchQuery, true);
-        onRefreshBootstrap();
-      }
-    };
-    document.addEventListener("visibilitychange", onVisible);
-    return () => document.removeEventListener("visibilitychange", onVisible);
-  }, [fetchItems, onRefreshBootstrap, searchQuery, typeFilter]);
+  // Chronological order (oldest -> newest at bottom like WhatsApp/Telegram)
+  const orderedItems = useMemo(() => [...items].reverse(), [items]);
 
-  // Serverless cloud sync fallback (for Vercel + Supabase where SSE isn't shared across instances)
+  // Scroll to bottom when switching channels or sending
+  const scrollToBottom = useCallback((smooth = false) => {
+    requestAnimationFrame(() => {
+      messagesEndRef.current?.scrollIntoView({ behavior: smooth ? "smooth" : "auto" });
+    });
+  }, []);
+
   useEffect(() => {
-    if (bootstrap.storageMode !== "supabase") return;
-    const timer = setInterval(() => {
-      if (document.visibilityState === "visible") {
-        fetchItems(channelRef.current, typeFilter, searchQuery, true);
-        onRefreshBootstrap();
-      }
-    }, 3500);
-    return () => clearInterval(timer);
-  }, [bootstrap.storageMode, fetchItems, onRefreshBootstrap, searchQuery, typeFilter]);
+    if (!loadingItems) {
+      scrollToBottom(false);
+    }
+  }, [channel.scopeType, channel.scopeId, loadingItems, scrollToBottom]);
+
+  // Pull-to-refresh touch & mouse drag handlers
+  const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    const el = scrollContainerRef.current;
+    if (!el || el.scrollTop > 0 || refreshing) return;
+    pullStartYRef.current = e.touches[0].clientY;
+  };
+
+  const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (pullStartYRef.current === null || refreshing) return;
+    const el = scrollContainerRef.current;
+    if (!el || el.scrollTop > 0) {
+      pullStartYRef.current = null;
+      setPullDistance(0);
+      return;
+    }
+    const delta = e.touches[0].clientY - pullStartYRef.current;
+    if (delta > 0) {
+      setPullDistance(Math.min(88, delta * 0.5));
+    } else {
+      setPullDistance(0);
+    }
+  };
+
+  const handleTouchEnd = () => {
+    if (pullStartYRef.current === null) return;
+    pullStartYRef.current = null;
+    if (pullDistance >= 58) {
+      triggerRefresh();
+    } else {
+      setPullDistance(0);
+    }
+  };
+
+  const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    const tag = (e.target as HTMLElement)?.tagName;
+    if (["INPUT", "TEXTAREA", "BUTTON", "A", "VIDEO", "IMG"].includes(tag)) return;
+    const el = scrollContainerRef.current;
+    if (!el || el.scrollTop > 0 || refreshing) return;
+    mousePullingRef.current = true;
+    pullStartYRef.current = e.clientY;
+  };
+
+  const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!mousePullingRef.current || pullStartYRef.current === null || refreshing) return;
+    const el = scrollContainerRef.current;
+    if (!el || el.scrollTop > 0) {
+      mousePullingRef.current = false;
+      pullStartYRef.current = null;
+      setPullDistance(0);
+      return;
+    }
+    const delta = e.clientY - pullStartYRef.current;
+    if (delta > 8) {
+      setPullDistance(Math.min(88, delta * 0.5));
+    }
+  };
+
+  const handleMouseUp = () => {
+    if (!mousePullingRef.current) return;
+    mousePullingRef.current = false;
+    pullStartYRef.current = null;
+    if (pullDistance >= 58) {
+      triggerRefresh();
+    } else {
+      setPullDistance(0);
+    }
+  };
 
   const otherStaff = useMemo(
     () => bootstrap.staff.filter((s) => s.id !== user.id && s.status === "active"),
     [bootstrap.staff, user.id]
   );
 
+  const filteredRooms = useMemo(() => {
+    const q = chatListQuery.trim().toLowerCase();
+    if (!q) return bootstrap.rooms;
+    return bootstrap.rooms.filter(
+      (r) => r.name.toLowerCase().includes(q) || r.description.toLowerCase().includes(q)
+    );
+  }, [bootstrap.rooms, chatListQuery]);
+
+  const filteredStaff = useMemo(() => {
+    const q = chatListQuery.trim().toLowerCase();
+    if (!q) return otherStaff;
+    return otherStaff.filter(
+      (s) =>
+        s.name.toLowerCase().includes(q) ||
+        s.title.toLowerCase().includes(q) ||
+        s.roleName.toLowerCase().includes(q)
+    );
+  }, [otherStaff, chatListQuery]);
+
   const selectChannel = (next: ActiveChannel) => {
     setChannel(next);
-    setSidebarOpen(false);
+    setMobileView("chat");
     setErrorBanner(null);
   };
 
@@ -364,7 +478,7 @@ export function WorkspaceApp({
       const data = (await res.json()) as { item: ItemWithSender };
       setComposerText("");
       setItems((prev) => (prev.some((i) => i.id === data.item.id) ? prev : [data.item, ...prev]));
-      showToast("Sent");
+      scrollToBottom(true);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "Failed to send message");
     } finally {
@@ -387,7 +501,9 @@ export function WorkspaceApp({
         });
         setItems((prev) => (prev.some((item) => item.id === created.id) ? prev : [created, ...prev]));
       }
-      showToast(files.length > 1 ? `Uploaded ${files.length} files` : "File shared");
+      await onRefreshBootstrap();
+      showToast(files.length > 1 ? `Shared ${files.length} files` : "File sent");
+      scrollToBottom(true);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "Upload failed");
     } finally {
@@ -449,11 +565,26 @@ export function WorkspaceApp({
     setTimeout(() => setCopiedId(null), 1800);
   };
 
+  const handleToggleReaction = async (itemId: string, reaction = "super_fire") => {
+    const res = await fetch(`/api/items/${itemId}/react`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ reaction }),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { reactions: ItemWithSender["reactions"] };
+      setItems((prev) =>
+        prev.map((i) => (i.id === itemId ? { ...i, reactions: data.reactions } : i))
+      );
+    }
+  };
+
   const handleDeleteItem = async (itemId: string) => {
     const res = await fetch(`/api/items/${itemId}`, { method: "DELETE" });
     if (res.ok) {
       setItems((prev) => prev.filter((i) => i.id !== itemId));
-      showToast("Item deleted");
+      await onRefreshBootstrap();
+      showToast("Deleted");
     } else {
       const err = await res.json().catch(() => ({}));
       setErrorBanner(err.error || "Could not delete item");
@@ -482,7 +613,7 @@ export function WorkspaceApp({
 
   const filterOptions: Array<{ key: FilterChip; label: string }> = [
     { key: "all", label: "All" },
-    { key: "text", label: "Text & Links" },
+    { key: "text", label: "Text" },
     { key: "image", label: "Photos" },
     { key: "video", label: "Videos" },
     { key: "pdf", label: "PDFs" },
@@ -490,213 +621,14 @@ export function WorkspaceApp({
   ];
 
   const isDmBlocked = channel.scopeType === "dm" && !canDirectMsg;
-
-  const renderSidebarContent = () => (
-    <div className="flex h-full flex-col bg-slate-950 text-slate-100">
-      <div className="flex items-center justify-between border-b border-slate-800/80 px-4 py-4">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-500 to-sky-500 text-sm font-extrabold text-white shadow-md">
-              97
-            </div>
-            <div className="min-w-0">
-              <div className="truncate text-sm font-bold text-white">{workspace.schoolName}</div>
-              <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
-                <span
-                  className={`h-2 w-2 rounded-full ${
-                    sseConnected || bootstrap.storageMode === "supabase"
-                      ? "bg-emerald-400"
-                      : "bg-amber-400"
-                  }`}
-                />
-                {bootstrap.storageMode === "supabase" ? "Cloud Sync" : sseConnected ? "Live Sync" : "Reconnecting"}
-              </div>
-            </div>
-          </div>
-        </div>
-        <button
-          type="button"
-          onClick={() => setSidebarOpen(false)}
-          className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 md:hidden"
-        >
-          <X className="h-5 w-5" />
-        </button>
-      </div>
-
-      <div className="flex-1 space-y-5 overflow-y-auto px-3 py-4">
-        <div>
-          <div className="px-2 pb-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-            Personal Space
-          </div>
-          <button
-            type="button"
-            onClick={() =>
-              selectChannel({
-                scopeType: "personal",
-                scopeId: user.id,
-                title: "My Devices",
-                subtitle: `Synced across your ${bootstrap.myDevices.length} linked device(s)`,
-              })
-            }
-            className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-sm transition ${
-              channel.scopeType === "personal"
-                ? "bg-gradient-to-r from-indigo-600 to-indigo-500 font-semibold text-white shadow-sm"
-                : "text-slate-300 hover:bg-slate-800/80"
-            }`}
-          >
-            <span className="flex items-center gap-2.5">
-              <Laptop className="h-4 w-4 shrink-0" />
-              My Devices
-            </span>
-            <span className="rounded-full bg-white/15 px-2 py-0.5 text-[10px]">
-              {bootstrap.myDevices.length}
-            </span>
-          </button>
-        </div>
-
-        <div>
-          <div className="px-2 pb-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-            Office Rooms ({bootstrap.rooms.length})
-          </div>
-          <div className="space-y-1">
-            {bootstrap.rooms.map((room) => {
-              const active = channel.scopeType === "room" && channel.scopeId === room.id;
-              return (
-                <button
-                  key={room.id}
-                  type="button"
-                  onClick={() =>
-                    selectChannel({
-                      scopeType: "room",
-                      scopeId: room.id,
-                      title: `# ${room.name}`,
-                      subtitle: room.description || "Office room",
-                    })
-                  }
-                  className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-sm transition ${
-                    active
-                      ? "bg-gradient-to-r from-indigo-600 to-indigo-500 font-semibold text-white shadow-sm"
-                      : "text-slate-300 hover:bg-slate-800/80"
-                  }`}
-                >
-                  <Hash className="h-4 w-4 shrink-0 text-slate-400" />
-                  <span className="truncate">{room.name}</span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        <div>
-          <div className="px-2 pb-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-            Direct (Staff)
-          </div>
-          {otherStaff.length === 0 ? (
-            <div className="px-3 py-2 text-xs text-slate-500">
-              No other staff joined yet. Use Admin Console to invite staff.
-            </div>
-          ) : (
-            <div className="space-y-1">
-              {otherStaff.map((member) => {
-                const dmId = canonicalDmScopeId(user.id, member.id);
-                const active = channel.scopeType === "dm" && channel.scopeId === dmId;
-                return (
-                  <button
-                    key={member.id}
-                    type="button"
-                    onClick={() =>
-                      selectChannel({
-                        scopeType: "dm",
-                        scopeId: dmId,
-                        title: member.name,
-                        subtitle: `Direct transfer · ${member.title}`,
-                      })
-                    }
-                    className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-sm transition ${
-                      active
-                        ? "bg-gradient-to-r from-indigo-600 to-indigo-500 font-semibold text-white shadow-sm"
-                        : "text-slate-300 hover:bg-slate-800/80"
-                    }`}
-                  >
-                    <UserIcon className="h-4 w-4 shrink-0 text-slate-400" />
-                    <div className="min-w-0">
-                      <div className="truncate">{member.name}</div>
-                      <div className="truncate text-[10px] text-slate-400">
-                        {member.roleName || member.title}
-                      </div>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      </div>
-
-      <div className="space-y-2 border-t border-slate-800/80 p-3">
-        <div className="grid grid-cols-2 gap-2">
-          <button
-            type="button"
-            onClick={() => setDevicesModalOpen(true)}
-            className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-2.5 py-2 text-xs font-medium text-slate-200 ring-1 ring-slate-800 hover:bg-slate-800"
-          >
-            <QrCode className="h-3.5 w-3.5 text-sky-400" />
-            Pair Device
-          </button>
-          <button
-            type="button"
-            onClick={toggleAlerts}
-            className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-2.5 py-2 text-xs font-medium text-slate-200 ring-1 ring-slate-800 hover:bg-slate-800"
-          >
-            {alertsEnabled ? (
-              <Bell className="h-3.5 w-3.5 text-emerald-400" />
-            ) : (
-              <BellOff className="h-3.5 w-3.5 text-slate-400" />
-            )}
-            {alertsEnabled ? "Alerts On" : "Alerts Off"}
-          </button>
-        </div>
-
-        {showAdminConsole && (
-          <button
-            type="button"
-            onClick={() => setAdminModalOpen(true)}
-            className="flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-500/20 px-3 py-2 text-xs font-semibold text-indigo-300 ring-1 ring-indigo-500/40 hover:bg-indigo-500/30"
-          >
-            <Shield className="h-3.5 w-3.5" />
-            Admin & Role Console
-          </button>
-        )}
-
-        {installPrompt && (
-          <button
-            type="button"
-            onClick={handleInstallPwa}
-            className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-500"
-          >
-            <Smartphone className="h-3.5 w-3.5" />
-            Install App on Device
-          </button>
-        )}
-
-        <div className="rounded-xl bg-slate-900/90 px-3 py-2 text-[11px] ring-1 ring-slate-800/80">
-          <div className="flex items-center justify-between gap-2">
-            <span className="truncate font-semibold text-slate-100">{user.name}</span>
-            <span className="shrink-0 rounded-md bg-indigo-500/20 px-1.5 py-0.5 text-[10px] font-medium text-indigo-300">
-              {user.roleName}
-            </span>
-          </div>
-          <div className="mt-0.5 truncate text-slate-400">
-            {device.label} · {device.platform}
-          </div>
-        </div>
-      </div>
-    </div>
-  );
+  const storage = bootstrap.storageUsage;
+  const remPct = storage?.remainingPercent ?? 100;
+  const storageBarColor =
+    remPct > 30 ? "bg-[#00a884]" : remPct > 10 ? "bg-amber-500" : "bg-rose-500";
 
   return (
     <div
-      className="relative flex h-screen overflow-hidden bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100"
+      className="relative flex h-screen overflow-hidden bg-[#eae6df] text-slate-900 dark:bg-[#0b141a] dark:text-slate-100"
       onDragOver={(e) => {
         if (!canUploadFiles || isDmBlocked) return;
         e.preventDefault();
@@ -717,100 +649,450 @@ export function WorkspaceApp({
     >
       {/* Drag & Drop Overlay */}
       {dragging && (
-        <div className="pointer-events-none fixed inset-0 z-50 flex flex-col items-center justify-center bg-indigo-950/80 text-white backdrop-blur-xs">
-          <UploadCloud className="mb-3 h-14 w-14 text-sky-300" />
-          <div className="text-xl font-bold">Drop files to share into {channel.title}</div>
-          <div className="mt-1 text-sm text-indigo-200">
+        <div className="pointer-events-none fixed inset-0 z-50 flex flex-col items-center justify-center bg-emerald-950/80 text-white backdrop-blur-xs">
+          <UploadCloud className="mb-3 h-14 w-14 text-[#00a884]" />
+          <div className="text-xl font-bold">Drop files into {channel.title}</div>
+          <div className="mt-1 text-sm text-emerald-200">
             Photos, videos, PDFs, or any document
           </div>
         </div>
       )}
 
-      {/* Desktop Sidebar */}
-      <aside className="hidden w-72 shrink-0 md:block">{renderSidebarContent()}</aside>
+      {/* LEFT PANE: WhatsApp / Telegram Style Chat List */}
+      <aside
+        className={`${
+          mobileView === "list" ? "flex" : "hidden"
+        } w-full flex-col border-r border-slate-200 bg-white dark:border-slate-800 dark:bg-[#111b21] md:flex md:w-[340px] md:shrink-0`}
+      >
+        {/* Top User Bar */}
+        <div className="flex items-center justify-between gap-2 bg-[#f0f2f5] px-3.5 py-3 dark:bg-[#202c33]">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#00a884] text-xs font-bold text-white">
+              {user.name.slice(0, 2).toUpperCase()}
+            </div>
+            <div className="min-w-0">
+              <div className="truncate text-sm font-bold text-slate-900 dark:text-white">
+                {user.name}
+              </div>
+              <div className="flex items-center gap-1 text-[11px] text-slate-500 dark:text-[#8696a0]">
+                <span className="truncate">{workspace.schoolName}</span>
+                <span className="shrink-0 font-medium text-[#00a884]">· {user.roleName}</span>
+              </div>
+            </div>
+          </div>
 
-      {/* Mobile Sidebar Drawer */}
-      {sidebarOpen && (
-        <div className="fixed inset-0 z-40 flex md:hidden">
-          <div className="w-72 shrink-0">{renderSidebarContent()}</div>
-          <div className="flex-1 bg-slate-950/60" onClick={() => setSidebarOpen(false)} />
-        </div>
-      )}
-
-      {/* Main Content */}
-      <main className="flex min-w-0 flex-1 flex-col">
-        {/* Header + Search + Filters */}
-        <header className="border-b border-slate-200 bg-white/95 px-4 py-3 backdrop-blur-sm dark:border-slate-800 dark:bg-slate-900/95 sm:px-6">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex min-w-0 items-center gap-3">
+          <div className="flex shrink-0 items-center gap-0.5">
+            <button
+              type="button"
+              onClick={() => setPinModalOpen(true)}
+              className={`rounded-full p-1.5 transition hover:bg-black/5 dark:hover:bg-white/10 ${
+                user.hasPin ? "text-[#00a884]" : "text-slate-600 dark:text-[#aebac1]"
+              }`}
+              title={user.hasPin ? "4-Digit PIN Lock Active" : "Set 4-Digit PIN Lock"}
+              aria-label="4-Digit PIN Lock"
+            >
+              <Lock className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={toggleDarkMode}
+              className="rounded-full p-1.5 text-slate-600 transition hover:bg-black/5 dark:text-[#aebac1] dark:hover:bg-white/10"
+              title={darkMode ? "Light Mode" : "Dark Mode"}
+              aria-label="Toggle theme"
+            >
+              {darkMode ? <Sun className="h-4 w-4 text-amber-400" /> : <Moon className="h-4 w-4" />}
+            </button>
+            <button
+              type="button"
+              onClick={() => setDevicesModalOpen(true)}
+              className="rounded-full p-1.5 text-slate-600 transition hover:bg-black/5 dark:text-[#aebac1] dark:hover:bg-white/10"
+              title="Pair Device (QR)"
+              aria-label="Pair Device"
+            >
+              <QrCode className="h-4 w-4" />
+            </button>
+            {showAdminConsole && (
               <button
                 type="button"
-                onClick={() => setSidebarOpen(true)}
-                className="rounded-xl border border-slate-200 p-2 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 md:hidden"
-                aria-label="Open menu"
+                onClick={() => setAdminModalOpen(true)}
+                className="rounded-full p-1.5 text-indigo-600 transition hover:bg-indigo-50 dark:text-sky-400 dark:hover:bg-white/10"
+                title="Admin & Role Console"
+                aria-label="Admin Console"
               >
-                <Menu className="h-5 w-5" />
+                <Shield className="h-4 w-4" />
               </button>
-              <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <h1 className="truncate text-base font-bold text-slate-900 dark:text-white sm:text-lg">
-                    {channel.title}
-                  </h1>
-                  <span className="hidden rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300 sm:inline-block">
-                    {items.length} item{items.length === 1 ? "" : "s"}
+            )}
+          </div>
+        </div>
+
+        {/* Remaining Storage Percentage Meter (Visible to Everyone) */}
+        {storage && (
+          <div className="border-b border-slate-100 bg-slate-50/80 px-4 py-2.5 dark:border-slate-800/80 dark:bg-[#111b21]">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-slate-700 dark:text-slate-200">
+                <HardDrive className="h-3.5 w-3.5 text-[#00a884]" />
+                Storage Left: {storage.remainingPercent}%
+              </span>
+              <span className="text-slate-500 dark:text-[#8696a0]">
+                {formatBytes(storage.usedBytes)} / {formatBytes(storage.quotaBytes)}
+              </span>
+            </div>
+            <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-[#202c33]">
+              <div
+                className={`h-full rounded-full transition-all ${storageBarColor}`}
+                style={{ width: `${Math.max(2, Math.min(100, storage.remainingPercent))}%` }}
+              />
+            </div>
+          </div>
+        )}
+
+        {/* Chat List Search */}
+        <div className="border-b border-slate-100 px-3 py-2 dark:border-slate-800/80">
+          <div className="relative">
+            <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
+            <input
+              type="search"
+              value={chatListQuery}
+              onChange={(e) => setChatListQuery(e.target.value)}
+              placeholder="Search office rooms or personal chats..."
+              className="w-full rounded-xl bg-[#f0f2f5] py-2 pr-3 pl-9 text-xs text-slate-800 outline-none focus:ring-1 focus:ring-[#00a884] dark:bg-[#202c33] dark:text-slate-100"
+            />
+          </div>
+        </div>
+
+        {/* Chat List Sections */}
+        <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/60">
+          {/* My Devices */}
+          <div className="py-1">
+            <button
+              type="button"
+              onClick={() =>
+                selectChannel({
+                  scopeType: "personal",
+                  scopeId: user.id,
+                  title: "My Devices",
+                  subtitle: `Synced across your ${bootstrap.myDevices.length} linked device(s)`,
+                })
+              }
+              className={`flex w-full items-center gap-3 px-4 py-3 text-left transition ${
+                channel.scopeType === "personal"
+                  ? "bg-[#f0f2f5] dark:bg-[#2a3942]"
+                  : "hover:bg-slate-50 dark:hover:bg-[#202c33]/60"
+              }`}
+            >
+              <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-indigo-600 text-white">
+                <Laptop className="h-5 w-5" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center justify-between">
+                  <span className="truncate text-sm font-semibold text-slate-900 dark:text-white">
+                    My Devices (Saved)
+                  </span>
+                  <span className="rounded-full bg-[#00a884]/15 px-2 py-0.5 text-[10px] font-bold text-[#00a884]">
+                    {bootstrap.myDevices.length}
                   </span>
                 </div>
-                <p className="truncate text-xs text-slate-500 dark:text-slate-400">
-                  {channel.subtitle}
+                <div className="truncate text-xs text-slate-500 dark:text-[#8696a0]">
+                  Personal clipboard & files across PC + phone
+                </div>
+              </div>
+            </button>
+          </div>
+
+          {/* Office Rooms */}
+          <div className="py-1">
+            <div className="px-4 py-2 text-[11px] font-bold uppercase tracking-wider text-[#008069] dark:text-[#00a884]">
+              Office Rooms ({filteredRooms.length})
+            </div>
+            {filteredRooms.map((room) => {
+              const active = channel.scopeType === "room" && channel.scopeId === room.id;
+              return (
+                <button
+                  key={room.id}
+                  type="button"
+                  onClick={() =>
+                    selectChannel({
+                      scopeType: "room",
+                      scopeId: room.id,
+                      title: room.name,
+                      subtitle: room.description || "Office room",
+                    })
+                  }
+                  className={`flex w-full items-center gap-3 px-4 py-2.5 text-left transition ${
+                    active
+                      ? "bg-[#f0f2f5] dark:bg-[#2a3942]"
+                      : "hover:bg-slate-50 dark:hover:bg-[#202c33]/60"
+                  }`}
+                >
+                  <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-sky-500/15 text-sky-600 dark:bg-sky-500/20 dark:text-sky-400">
+                    <Hash className="h-5 w-5" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-sm font-semibold text-slate-900 dark:text-white">
+                      {room.name}
+                    </div>
+                    <div className="truncate text-xs text-slate-500 dark:text-[#8696a0]">
+                      {room.description || "Office sharing room"}
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Personal Chats (1-on-1 Staff) */}
+          <div className="py-1">
+            <div className="flex items-center justify-between px-4 py-2">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-[#008069] dark:text-[#00a884]">
+                Personal Chats ({filteredStaff.length})
+              </span>
+              <MessageSquarePlus className="h-3.5 w-3.5 text-slate-400" />
+            </div>
+            {filteredStaff.length === 0 ? (
+              <div className="px-4 py-3 text-xs text-slate-500 dark:text-[#8696a0]">
+                {otherStaff.length === 0
+                  ? "No other staff joined yet. Invite staff from the Admin Console."
+                  : "No matching staff found."}
+              </div>
+            ) : (
+              filteredStaff.map((member) => {
+                const dmId = canonicalDmScopeId(user.id, member.id);
+                const active = channel.scopeType === "dm" && channel.scopeId === dmId;
+                return (
+                  <button
+                    key={member.id}
+                    type="button"
+                    onClick={() =>
+                      selectChannel({
+                        scopeType: "dm",
+                        scopeId: dmId,
+                        title: member.name,
+                        subtitle: `Personal Chat · ${member.title}`,
+                      })
+                    }
+                    className={`flex w-full items-center gap-3 px-4 py-2.5 text-left transition ${
+                      active
+                        ? "bg-[#f0f2f5] dark:bg-[#2a3942]"
+                        : "hover:bg-slate-50 dark:hover:bg-[#202c33]/60"
+                    }`}
+                  >
+                    <div
+                      className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-sm font-bold text-white ${avatarColorFor(
+                        member.id
+                      )}`}
+                    >
+                      {member.name.slice(0, 2).toUpperCase()}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate text-sm font-semibold text-slate-900 dark:text-white">
+                          {member.name}
+                        </span>
+                        <span className="shrink-0 rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-[#202c33] dark:text-[#8696a0]">
+                          {member.roleName}
+                        </span>
+                      </div>
+                      <div className="truncate text-xs text-slate-500 dark:text-[#8696a0]">
+                        {member.title} · Tap to chat or send files
+                      </div>
+                    </div>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </div>
+
+        {/* Bottom Device Info & Install Button */}
+        <div className="border-t border-slate-200 bg-[#f0f2f5] px-4 py-2.5 text-[11px] dark:border-slate-800 dark:bg-[#202c33]">
+          <div className="flex items-center justify-between gap-2">
+            <span className="truncate text-slate-600 dark:text-[#aebac1]">
+              {device.label} · {sseConnected || bootstrap.storageMode === "supabase" ? "Connected" : "Offline"}
+            </span>
+            {installPrompt && (
+              <button
+                type="button"
+                onClick={handleInstallPwa}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[#00a884] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#008f6f]"
+              >
+                <Smartphone className="h-3 w-3" />
+                Install App
+              </button>
+            )}
+          </div>
+        </div>
+      </aside>
+
+      {/* RIGHT PANE: WhatsApp / Telegram Conversation View */}
+      <main
+        className={`${
+          mobileView === "chat" ? "flex" : "hidden"
+        } min-w-0 flex-1 flex-col md:flex`}
+      >
+        {/* Chat Header */}
+        <header className="border-b border-slate-200 bg-[#f0f2f5] px-3 py-2.5 dark:border-slate-800 dark:bg-[#202c33] sm:px-5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => setMobileView("list")}
+                className="rounded-full p-2 text-slate-600 hover:bg-black/5 dark:text-[#aebac1] dark:hover:bg-white/10 md:hidden"
+                aria-label="Back to chats"
+              >
+                <ArrowLeft className="h-5 w-5" />
+              </button>
+
+              <div
+                className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-sm font-bold text-white ${
+                  channel.scopeType === "personal"
+                    ? "bg-indigo-600"
+                    : channel.scopeType === "room"
+                    ? "bg-sky-600"
+                    : avatarColorFor(channel.scopeId)
+                }`}
+              >
+                {channel.scopeType === "personal" ? (
+                  <Laptop className="h-5 w-5" />
+                ) : channel.scopeType === "room" ? (
+                  <Hash className="h-5 w-5" />
+                ) : (
+                  channel.title.slice(0, 2).toUpperCase()
+                )}
+              </div>
+
+              <div className="min-w-0">
+                <h1 className="truncate text-sm font-bold text-slate-900 dark:text-white sm:text-base">
+                  {channel.title}
+                </h1>
+                <p className="truncate text-xs text-slate-500 dark:text-[#8696a0]">
+                  {channel.subtitle} · Pull down to refresh
                 </p>
               </div>
             </div>
 
-            <div className="flex w-full items-center gap-2 sm:w-auto">
-              <div className="relative flex-1 sm:w-64">
-                <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
-                <input
-                  type="search"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search text, files, staff..."
-                  className="w-full rounded-xl border border-slate-200 bg-slate-50 py-1.5 pr-3 pl-9 text-xs text-slate-800 outline-none focus:border-indigo-400 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:bg-slate-900"
-                />
-              </div>
+            <div className="flex items-center gap-1">
               <button
                 type="button"
-                onClick={toggleDarkMode}
-                className="rounded-xl border border-slate-200 bg-slate-50 p-2 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
-                title={darkMode ? "Switch to Light Mode" : "Switch to Dark Mode"}
-                aria-label="Toggle theme"
+                onClick={triggerRefresh}
+                disabled={refreshing}
+                className="rounded-full p-2 text-slate-600 transition hover:bg-black/5 dark:text-[#aebac1] dark:hover:bg-white/10"
+                title="Refresh chat"
+                aria-label="Refresh chat"
               >
-                {darkMode ? <Sun className="h-4 w-4 text-amber-400" /> : <Moon className="h-4 w-4" />}
+                <RefreshCw className={`h-4 w-4 ${refreshing ? "animate-spin text-[#00a884]" : ""}`} />
               </button>
+              <button
+                type="button"
+                onClick={() => setShowInChatSearch((v) => !v)}
+                className={`rounded-full p-2 transition hover:bg-black/5 dark:hover:bg-white/10 ${
+                  showInChatSearch ? "text-[#00a884]" : "text-slate-600 dark:text-[#aebac1]"
+                }`}
+                title="Search & filter messages"
+                aria-label="Search messages"
+              >
+                <Search className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={toggleAlerts}
+                className="rounded-full p-2 text-slate-600 transition hover:bg-black/5 dark:text-[#aebac1] dark:hover:bg-white/10"
+                title={alertsEnabled ? "Mute notifications" : "Enable notifications"}
+                aria-label="Toggle alerts"
+              >
+                {alertsEnabled ? (
+                  <Bell className="h-4 w-4 text-[#00a884]" />
+                ) : (
+                  <BellOff className="h-4 w-4" />
+                )}
+              </button>
+              {user.hasPin && (
+                <button
+                  type="button"
+                  onClick={onLockNow}
+                  className="rounded-full p-2 text-[#00a884] transition hover:bg-black/5 dark:hover:bg-white/10"
+                  title="Lock screen now"
+                  aria-label="Lock screen"
+                >
+                  <Lock className="h-4 w-4" />
+                </button>
+              )}
             </div>
           </div>
 
-          <div className="mt-3 flex flex-wrap gap-1.5">
-            {filterOptions.map((opt) => (
-              <button
-                key={opt.key}
-                type="button"
-                onClick={() => setTypeFilter(opt.key)}
-                className={`rounded-full px-3 py-1 text-xs font-medium transition ${
-                  typeFilter === opt.key
-                    ? "bg-indigo-600 text-white shadow-2xs"
-                    : "bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
+          {/* Expandable Search & Media Filter Bar */}
+          {showInChatSearch && (
+            <div className="mt-2.5 space-y-2 border-t border-slate-200/70 pt-2.5 dark:border-slate-700/70">
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder={`Search in ${channel.title}...`}
+                className="w-full rounded-xl bg-white px-3 py-1.5 text-xs text-slate-800 outline-none focus:ring-1 focus:ring-[#00a884] dark:bg-[#111b21] dark:text-slate-100"
+              />
+              <div className="flex flex-wrap gap-1.5">
+                {filterOptions.map((opt) => (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    onClick={() => setTypeFilter(opt.key)}
+                    className={`rounded-full px-3 py-1 text-[11px] font-semibold transition ${
+                      typeFilter === opt.key
+                        ? "bg-[#00a884] text-white"
+                        : "bg-white text-slate-600 hover:bg-slate-100 dark:bg-[#111b21] dark:text-[#aebac1]"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
         </header>
 
-        {/* Items Timeline */}
-        <div className="flex-1 overflow-y-auto px-4 py-4 sm:px-6">
+        {/* Scrollable Chat Wallpaper Area with Pull-to-Refresh Buffering Spinner */}
+        <div
+          ref={scrollContainerRef}
+          onTouchStart={handleTouchStart}
+          onTouchMove={handleTouchMove}
+          onTouchEnd={handleTouchEnd}
+          onMouseDown={handleMouseDown}
+          onMouseMove={handleMouseMove}
+          onMouseUp={handleMouseUp}
+          onMouseLeave={handleMouseUp}
+          className="chat-wallpaper relative flex-1 overflow-y-auto px-3 py-4 sm:px-6"
+        >
+          {/* Pull-to-Refresh Indicator */}
+          {(pullDistance > 0 || refreshing) && (
+            <div
+              className="mx-auto mb-3 flex items-center justify-center transition-all"
+              style={{
+                height: refreshing ? 48 : Math.max(28, pullDistance),
+              }}
+            >
+              <div className="inline-flex items-center gap-2 rounded-full bg-white/95 px-4 py-1.5 text-xs font-semibold text-slate-700 shadow-md dark:bg-[#202c33] dark:text-slate-100">
+                <Loader2
+                  className={`h-4 w-4 text-[#00a884] ${
+                    refreshing ? "animate-spin" : ""
+                  }`}
+                  style={
+                    !refreshing
+                      ? { transform: `rotate(${Math.min(360, pullDistance * 5)}deg)` }
+                      : undefined
+                  }
+                />
+                <span>
+                  {refreshing
+                    ? "Refreshing chats..."
+                    : pullDistance >= 58
+                    ? "Release to refresh"
+                    : "Pull down to refresh"}
+                </span>
+              </div>
+            </div>
+          )}
+
           {errorBanner && (
-            <div className="mx-auto mb-4 flex max-w-4xl items-center justify-between rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-700 dark:border-rose-900/50 dark:bg-rose-950/40 dark:text-rose-300">
+            <div className="mx-auto mb-3 flex max-w-3xl items-center justify-between rounded-xl border border-rose-200 bg-rose-50 px-4 py-2 text-xs text-rose-700 shadow-sm dark:border-rose-900/50 dark:bg-rose-950/80 dark:text-rose-200">
               <span>{errorBanner}</span>
               <button type="button" onClick={() => setErrorBanner(null)}>
                 <X className="h-4 w-4" />
@@ -819,248 +1101,267 @@ export function WorkspaceApp({
           )}
 
           {loadingItems ? (
-            <div className="py-12 text-center text-sm text-slate-500 dark:text-slate-400">
-              Loading shared items...
+            <div className="flex flex-col items-center justify-center py-16 text-xs text-slate-500 dark:text-[#8696a0]">
+              <Loader2 className="mb-2 h-6 w-6 animate-spin text-[#00a884]" />
+              Loading messages...
             </div>
-          ) : items.length === 0 ? (
-            <div className="mx-auto mt-10 max-w-md rounded-3xl border border-dashed border-slate-300 bg-white p-8 text-center shadow-2xs dark:border-slate-700 dark:bg-slate-900">
-              <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-50 text-indigo-500 dark:bg-indigo-950 dark:text-indigo-400">
-                <Sparkles className="h-6 w-6" />
-              </div>
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-                Nothing shared here yet
-              </h3>
-              <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
-                {canSendText || canUploadFiles
-                  ? "Paste copied text or screenshots (Ctrl+V), drag & drop photos/videos/PDFs, or use the attach button below."
-                  : "Items shared into this room will appear here automatically."}
-              </p>
+          ) : orderedItems.length === 0 ? (
+            <div className="mx-auto mt-10 max-w-sm rounded-2xl bg-white/90 px-5 py-4 text-center text-xs text-slate-600 shadow-xs dark:bg-[#202c33]/90 dark:text-[#aebac1]">
+              No messages or files here yet. Send a text, paste a screenshot, or attach photos,
+              videos, or PDFs below.
             </div>
           ) : (
-            <div className="mx-auto max-w-4xl space-y-3">
-              {items.map((item) => {
+            <div className="mx-auto flex max-w-4xl flex-col gap-2.5">
+              {orderedItems.map((item) => {
+                const isMine = item.senderUserId === user.id;
                 const canDelete =
                   hasPerm("delete_any_item") ||
-                  (item.senderUserId === user.id && hasPerm("delete_own_items"));
+                  (isMine && hasPerm("delete_own_items"));
                 const urls = item.textContent ? extractUrls(item.textContent) : [];
                 const fileUrl = `/api/files/${item.id}`;
                 const downloadUrl = `/api/files/${item.id}?download=1`;
-                const badge = ITEM_BADGE_MAP[item.itemType] || ITEM_BADGE_MAP.file;
+
+                const superFire = item.reactions?.find((r) => r.reaction === "super_fire");
+                const hasSuperFired = Boolean(superFire?.userIds.includes(user.id));
 
                 return (
-                  <article
+                  <div
                     key={item.id}
-                    className="rounded-2xl border border-slate-200/90 bg-white p-4 shadow-2xs transition hover:border-indigo-200 hover:shadow-sm dark:border-slate-800 dark:bg-slate-900 dark:hover:border-slate-700"
+                    className={`flex flex-col ${isMine ? "items-end" : "items-start"}`}
                   >
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="flex min-w-0 items-center gap-2.5">
-                        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-indigo-100 to-sky-100 text-xs font-bold text-indigo-700 dark:from-indigo-950 dark:to-sky-950 dark:text-indigo-300">
-                          {item.senderName.slice(0, 2).toUpperCase()}
-                        </div>
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                            <span className="font-semibold text-slate-900 dark:text-white">
+                    <div
+                      className={`group relative max-w-[88%] rounded-2xl px-3.5 py-2.5 shadow-xs sm:max-w-[74%] ${
+                        isMine
+                          ? "rounded-tr-sm bg-[#d9fdd3] text-slate-900 dark:bg-[#005c4b] dark:text-white"
+                          : "rounded-tl-sm bg-white text-slate-900 dark:bg-[#202c33] dark:text-slate-100"
+                      }`}
+                    >
+                      {/* Sender Name & Device */}
+                      <div className="mb-1 flex items-center justify-between gap-3 text-[11px]">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          {!isMine && (
+                            <span className="truncate font-bold text-[#008069] dark:text-[#53bdeb]">
                               {item.senderName}
                             </span>
-                            {item.senderDeviceLabel && (
-                              <span className="rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-                                {item.senderDeviceLabel}
-                              </span>
-                            )}
-                            <span className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${badge.cls}`}>
-                              {badge.label}
+                          )}
+                          {item.senderDeviceLabel && (
+                            <span className="truncate text-[10px] opacity-60">
+                              {item.senderDeviceLabel}
                             </span>
-                          </div>
-                          <div className="text-[11px] text-slate-400">
-                            {new Date(item.createdAt).toLocaleString()}
-                          </div>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1">
+                          {item.textContent && (
+                            <button
+                              type="button"
+                              onClick={() => handleCopyText(item.id, item.textContent!)}
+                              className="rounded-md px-1.5 py-0.5 text-[10px] font-medium opacity-75 transition hover:bg-black/10 hover:opacity-100 dark:hover:bg-white/10"
+                              title="Copy text"
+                            >
+                              {copiedId === item.id ? (
+                                <span className="inline-flex items-center gap-0.5 text-emerald-700 dark:text-emerald-300">
+                                  <Check className="h-3 w-3" /> Copied
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-0.5">
+                                  <Copy className="h-3 w-3" /> Copy
+                                </span>
+                              )}
+                            </button>
+                          )}
+                          {canDelete && (
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteItem(item.id)}
+                              className="rounded-md p-0.5 opacity-60 transition hover:bg-rose-500/15 hover:text-rose-600 hover:opacity-100 dark:hover:text-rose-400"
+                              title="Delete"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-1">
-                        {item.textContent && (
+                      {/* Image */}
+                      {item.itemType === "image" && item.storageKey && (
+                        <div className="mb-1.5">
                           <button
                             type="button"
-                            onClick={() => handleCopyText(item.id, item.textContent!)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                            onClick={() => setPreviewItem(item)}
+                            className="block overflow-hidden rounded-xl bg-black/5"
                           >
-                            {copiedId === item.id ? (
-                              <Check className="h-3.5 w-3.5 text-emerald-600" />
-                            ) : (
-                              <Copy className="h-3.5 w-3.5" />
-                            )}
-                            {copiedId === item.id ? "Copied!" : "Copy"}
+                            <img
+                              src={fileUrl}
+                              alt={item.fileName || "Shared photo"}
+                              className="max-h-72 w-auto object-contain"
+                            />
                           </button>
-                        )}
-                        {canDelete && (
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteItem(item.id)}
-                            className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/50 dark:hover:text-rose-400"
-                            title="Delete item"
-                          >
-                            <Trash2 className="h-4 w-4" />
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    {item.textContent && (
-                      <div className="mt-3">
-                        <p className="whitespace-pre-wrap break-words rounded-xl bg-slate-50 px-3.5 py-2.5 text-sm text-slate-800 dark:bg-slate-950/70 dark:text-slate-200">
-                          {item.textContent}
-                        </p>
-                        {urls.length > 0 && (
-                          <div className="mt-2 flex flex-wrap gap-2">
-                            {urls.map((u) => (
-                              <a
-                                key={u}
-                                href={u}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex items-center gap-1 rounded-lg bg-indigo-50 px-2.5 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-100 dark:bg-indigo-950/60 dark:text-indigo-300 dark:hover:bg-indigo-900/60"
-                              >
-                                <ExternalLink className="h-3 w-3" />
-                                <span className="max-w-xs truncate">{u}</span>
-                              </a>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    )}
-
-                    {item.itemType === "image" && item.storageKey && (
-                      <div className="mt-3">
-                        <button
-                          type="button"
-                          onClick={() => setPreviewItem(item)}
-                          className="group relative block overflow-hidden rounded-xl border border-slate-200 bg-slate-100 dark:border-slate-800 dark:bg-slate-950"
-                        >
-                          <img
-                            src={fileUrl}
-                            alt={item.fileName || "Shared photo"}
-                            className="max-h-80 w-auto object-contain transition group-hover:scale-[1.01]"
-                          />
-                        </button>
-                        <div className="mt-2 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-                          <span className="flex items-center gap-1.5 truncate">
-                            <ImageIcon className="h-3.5 w-3.5 text-sky-500" />
-                            {item.fileName} · {formatBytes(item.fileSize)}
-                          </span>
-                          <div className="flex items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() => setPreviewItem(item)}
-                              className="font-medium text-indigo-600 hover:underline dark:text-indigo-400"
-                            >
-                              Zoom
-                            </button>
-                            <a
-                              href={downloadUrl}
-                              className="inline-flex items-center gap-1 font-medium text-slate-700 hover:text-indigo-600 dark:text-slate-200 dark:hover:text-indigo-400"
-                            >
-                              <Download className="h-3.5 w-3.5" />
+                          <div className="mt-1 flex items-center justify-between gap-2 text-[11px] opacity-75">
+                            <span className="inline-flex items-center gap-1 truncate">
+                              <ImageIcon className="h-3 w-3" />
+                              {item.fileName} · {formatBytes(item.fileSize)}
+                            </span>
+                            <a href={downloadUrl} className="font-semibold hover:underline">
                               Save
                             </a>
                           </div>
                         </div>
-                      </div>
-                    )}
+                      )}
 
-                    {item.itemType === "video" && item.storageKey && (
-                      <div className="mt-3">
-                        <video
-                          src={fileUrl}
-                          controls
-                          preload="metadata"
-                          playsInline
-                          className="max-h-80 w-full rounded-xl bg-black"
-                        />
-                        <div className="mt-2 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-                          <span className="flex items-center gap-1.5 truncate">
-                            <Film className="h-3.5 w-3.5 text-purple-500" />
-                            {item.fileName} · {formatBytes(item.fileSize)}
-                          </span>
-                          <div className="flex items-center gap-3">
-                            <button
-                              type="button"
-                              onClick={() => setPreviewItem(item)}
-                              className="inline-flex items-center gap-1 font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+                      {/* Video */}
+                      {item.itemType === "video" && item.storageKey && (
+                        <div className="mb-1.5">
+                          <video
+                            src={fileUrl}
+                            controls
+                            preload="metadata"
+                            playsInline
+                            className="max-h-72 w-full rounded-xl bg-black"
+                          />
+                          <div className="mt-1 flex items-center justify-between gap-2 text-[11px] opacity-75">
+                            <span className="inline-flex items-center gap-1 truncate">
+                              <Film className="h-3 w-3" />
+                              {item.fileName} · {formatBytes(item.fileSize)}
+                            </span>
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setPreviewItem(item)}
+                                className="font-semibold hover:underline"
+                              >
+                                Expand
+                              </button>
+                              <a href={downloadUrl} className="font-semibold hover:underline">
+                                Save
+                              </a>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* PDF / File */}
+                      {(item.itemType === "pdf" || item.itemType === "file") && item.storageKey && (
+                        <div className="mb-1.5 flex items-center justify-between gap-3 rounded-xl bg-black/5 p-2.5 dark:bg-black/25">
+                          <div className="flex min-w-0 items-center gap-2.5">
+                            <div
+                              className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg ${
+                                item.itemType === "pdf"
+                                  ? "bg-rose-500/15 text-rose-600 dark:text-rose-400"
+                                  : "bg-sky-500/15 text-sky-600 dark:text-sky-400"
+                              }`}
                             >
-                              <Eye className="h-3.5 w-3.5" />
-                              Theater
-                            </button>
+                              {item.itemType === "pdf" ? (
+                                <FileText className="h-4 w-4" />
+                              ) : (
+                                <FileIcon className="h-4 w-4" />
+                              )}
+                            </div>
+                            <div className="min-w-0">
+                              <div className="truncate text-xs font-semibold">
+                                {item.fileName}
+                              </div>
+                              <div className="text-[10px] opacity-70">
+                                {formatBytes(item.fileSize)}
+                              </div>
+                            </div>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {item.itemType === "pdf" && (
+                              <button
+                                type="button"
+                                onClick={() => setPreviewItem(item)}
+                                className="inline-flex items-center gap-1 rounded-lg bg-white/80 px-2 py-1 text-[11px] font-semibold text-slate-800 hover:bg-white dark:bg-white/10 dark:text-white"
+                              >
+                                <Eye className="h-3 w-3" />
+                                View
+                              </button>
+                            )}
                             <a
                               href={downloadUrl}
-                              className="inline-flex items-center gap-1 font-medium text-slate-700 hover:text-indigo-600 dark:text-slate-200 dark:hover:text-indigo-400"
+                              className="inline-flex items-center gap-1 rounded-lg bg-[#00a884] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#008f6f]"
                             >
-                              <Download className="h-3.5 w-3.5" />
-                              Download
+                              <Download className="h-3 w-3" />
+                              Get
                             </a>
                           </div>
                         </div>
-                      </div>
-                    )}
+                      )}
 
-                    {(item.itemType === "pdf" || item.itemType === "file") && item.storageKey && (
-                      <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-3 dark:border-slate-800 dark:bg-slate-950/60">
-                        <div className="flex min-w-0 items-center gap-3">
-                          <div
-                            className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${
-                              item.itemType === "pdf"
-                                ? "bg-rose-100 text-rose-600 dark:bg-rose-950 dark:text-rose-400"
-                                : "bg-sky-100 text-sky-600 dark:bg-sky-950 dark:text-sky-400"
+                      {/* Text Content */}
+                      {item.textContent && (
+                        <div>
+                          <p className="whitespace-pre-wrap break-words text-[13.5px] leading-relaxed">
+                            {item.textContent}
+                          </p>
+                          {urls.length > 0 && (
+                            <div className="mt-1.5 flex flex-wrap gap-1.5">
+                              {urls.map((u) => (
+                                <a
+                                  key={u}
+                                  href={u}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 rounded-lg bg-black/5 px-2 py-0.5 text-[11px] font-medium text-[#027eb5] hover:underline dark:bg-black/20 dark:text-[#53bdeb]"
+                                >
+                                  <ExternalLink className="h-3 w-3" />
+                                  <span className="max-w-[220px] truncate">{u}</span>
+                                </a>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Footer: Super Fire Reaction + Timestamp */}
+                      <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => handleToggleReaction(item.id, "super_fire")}
+                            title={
+                              superFire?.userNames.length
+                                ? `Super Fire by: ${superFire.userNames.join(", ")}`
+                                : "React Super Fire"
+                            }
+                            className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold transition active:scale-95 ${
+                              hasSuperFired
+                                ? "bg-gradient-to-r from-orange-500 to-rose-500 text-white shadow-xs"
+                                : superFire && superFire.count > 0
+                                ? "bg-orange-500/15 text-orange-600 hover:bg-orange-500/25 dark:bg-orange-500/20 dark:text-orange-300"
+                                : "bg-black/5 text-slate-600 opacity-75 hover:bg-orange-500/15 hover:text-orange-600 hover:opacity-100 dark:bg-white/10 dark:text-slate-300"
                             }`}
                           >
-                            {item.itemType === "pdf" ? (
-                              <FileText className="h-5 w-5" />
-                            ) : (
-                              <FileIcon className="h-5 w-5" />
+                            <Flame className="h-3 w-3" />
+                            <span>Super Fire</span>
+                            {superFire && superFire.count > 0 && (
+                              <span className="ml-0.5 rounded-full bg-black/15 px-1.5 text-[10px]">
+                                {superFire.count}
+                              </span>
                             )}
-                          </div>
-                          <div className="min-w-0">
-                            <div className="truncate text-sm font-semibold text-slate-900 dark:text-white">
-                              {item.fileName}
-                            </div>
-                            <div className="text-xs text-slate-500 dark:text-slate-400">
-                              {formatBytes(item.fileSize)}
-                              {item.mimeType ? ` · ${item.mimeType}` : ""}
-                            </div>
-                          </div>
+                          </button>
                         </div>
-                        <div className="flex items-center gap-2">
-                          {item.itemType === "pdf" && (
-                            <button
-                              type="button"
-                              onClick={() => setPreviewItem(item)}
-                              className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 dark:border-indigo-800 dark:bg-indigo-950 dark:text-indigo-300"
-                            >
-                              <Eye className="h-3.5 w-3.5" />
-                              View PDF
-                            </button>
-                          )}
-                          <a
-                            href={downloadUrl}
-                            className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 dark:bg-indigo-600 dark:hover:bg-indigo-500"
-                          >
-                            <Download className="h-3.5 w-3.5" />
-                            Download
-                          </a>
-                        </div>
+
+                        <span className="text-[10px] opacity-60">
+                          {new Date(item.createdAt).toLocaleTimeString([], {
+                            hour: "2-digit",
+                            minute: "2-digit",
+                          })}
+                        </span>
                       </div>
-                    )}
-                  </article>
+                    </div>
+                  </div>
                 );
               })}
+              <div ref={messagesEndRef} />
             </div>
           )}
         </div>
 
-        {/* Sticky Universal Composer & Dropzone */}
-        <footer className="border-t border-slate-200 bg-white px-4 py-3 dark:border-slate-800 dark:bg-slate-900 sm:px-6">
+        {/* Bottom WhatsApp / Telegram Composer */}
+        <footer className="border-t border-slate-200 bg-[#f0f2f5] px-3 py-2.5 dark:border-slate-800 dark:bg-[#202c33] sm:px-5">
           <div className="mx-auto max-w-4xl">
             {isDmBlocked || (!canSendText && !canUploadFiles) ? (
-              <div className="flex items-center justify-center gap-2 rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400">
+              <div className="flex items-center justify-center gap-2 rounded-2xl bg-white px-4 py-2.5 text-xs text-slate-500 dark:bg-[#111b21] dark:text-[#8696a0]">
                 <Lock className="h-4 w-4" />
                 {isDmBlocked
                   ? "Direct messaging is disabled for your current role."
@@ -1069,80 +1370,82 @@ export function WorkspaceApp({
             ) : (
               <>
                 {uploadStatus && (
-                  <div className="mb-2 flex items-center gap-2 rounded-lg bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300">
-                    <UploadCloud className="h-4 w-4 animate-pulse" />
+                  <div className="mb-2 flex items-center gap-2 rounded-xl bg-white px-3 py-1.5 text-xs font-medium text-[#008069] shadow-2xs dark:bg-[#111b21] dark:text-[#00a884]">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     {uploadStatus}
                   </div>
                 )}
 
-                <div className="flex flex-col gap-2 rounded-2xl border border-slate-300 bg-slate-50 p-2 focus-within:border-indigo-500 focus-within:bg-white dark:border-slate-700 dark:bg-slate-950 dark:focus-within:bg-slate-900">
-                  {canSendText && (
-                    <textarea
-                      rows={2}
-                      value={composerText}
-                      onChange={(e) => setComposerText(e.target.value)}
-                      onPaste={handlePasteEvent}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" && !e.shiftKey) {
-                          e.preventDefault();
-                          handleSendText();
-                        }
-                      }}
-                      placeholder={`Paste text, links, or Ctrl+V screenshots into ${channel.title}...`}
-                      className="w-full resize-none bg-transparent px-2 py-1 text-sm text-slate-900 outline-none placeholder:text-slate-400 dark:text-slate-100"
-                    />
-                  )}
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200/80 pt-2 dark:border-slate-800">
-                    <div className="flex items-center gap-1.5">
-                      {canUploadFiles && (
-                        <>
-                          <input
-                            ref={fileInputRef}
-                            type="file"
-                            multiple
-                            className="hidden"
-                            onChange={async (e) => {
-                              const list = Array.from(e.target.files || []);
-                              e.target.value = "";
-                              await handleUploadFiles(list);
-                            }}
-                          />
-                          <button
-                            type="button"
-                            disabled={sending}
-                            onClick={() => fileInputRef.current?.click()}
-                            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-                          >
-                            <Paperclip className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
-                            Files / Photos / Video / PDF
-                          </button>
-                        </>
-                      )}
-                      {canSendText && (
-                        <button
-                          type="button"
-                          disabled={sending}
-                          onClick={handleQuickPasteButton}
-                          className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-                        >
-                          <ClipboardPaste className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
-                          Paste
-                        </button>
-                      )}
-                    </div>
-
-                    {canSendText && (
+                <div className="flex items-end gap-2">
+                  {canUploadFiles && (
+                    <>
+                      <input
+                        ref={fileInputRef}
+                        type="file"
+                        multiple
+                        className="hidden"
+                        onChange={async (e) => {
+                          const list = Array.from(e.target.files || []);
+                          e.target.value = "";
+                          await handleUploadFiles(list);
+                        }}
+                      />
                       <button
                         type="button"
-                        disabled={sending || !composerText.trim()}
-                        onClick={handleSendText}
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-40"
+                        disabled={sending}
+                        onClick={() => fileInputRef.current?.click()}
+                        className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white text-slate-600 shadow-2xs transition hover:bg-slate-100 disabled:opacity-50 dark:bg-[#2a3942] dark:text-[#aebac1]"
+                        title="Attach Photos, Videos, PDFs, or Files"
+                        aria-label="Attach files"
                       >
-                        <Send className="h-3.5 w-3.5" />
-                        Send
+                        <Paperclip className="h-5 w-5" />
                       </button>
-                    )}
-                  </div>
+                    </>
+                  )}
+
+                  {canSendText && (
+                    <button
+                      type="button"
+                      disabled={sending}
+                      onClick={handleQuickPasteButton}
+                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white text-slate-600 shadow-2xs transition hover:bg-slate-100 disabled:opacity-50 dark:bg-[#2a3942] dark:text-[#aebac1]"
+                      title="Paste clipboard text or image"
+                      aria-label="Paste from clipboard"
+                    >
+                      <ClipboardPaste className="h-5 w-5" />
+                    </button>
+                  )}
+
+                  {canSendText && (
+                    <div className="flex-1 rounded-2xl bg-white px-4 py-2 shadow-2xs dark:bg-[#2a3942]">
+                      <textarea
+                        rows={1}
+                        value={composerText}
+                        onChange={(e) => setComposerText(e.target.value)}
+                        onPaste={handlePasteEvent}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && !e.shiftKey) {
+                            e.preventDefault();
+                            handleSendText();
+                          }
+                        }}
+                        placeholder={`Message ${channel.title} (or Ctrl+V screenshot)...`}
+                        className="max-h-28 w-full resize-none bg-transparent text-sm text-slate-900 outline-none placeholder:text-slate-400 dark:text-white"
+                      />
+                    </div>
+                  )}
+
+                  {canSendText && (
+                    <button
+                      type="button"
+                      disabled={sending || !composerText.trim()}
+                      onClick={handleSendText}
+                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#00a884] text-white shadow-sm transition hover:bg-[#008f6f] disabled:opacity-40"
+                      aria-label="Send message"
+                    >
+                      <Send className="h-4 w-4" />
+                    </button>
+                  )}
                 </div>
               </>
             )}
@@ -1152,7 +1455,7 @@ export function WorkspaceApp({
 
       {/* Floating Toast */}
       {toastMsg && (
-        <div className="fixed right-5 bottom-24 z-50 flex items-center gap-2 rounded-xl bg-slate-900 px-4 py-2.5 text-xs font-semibold text-white shadow-lg dark:bg-indigo-600">
+        <div className="fixed right-5 bottom-20 z-50 flex items-center gap-2 rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white shadow-lg dark:bg-[#00a884]">
           <Check className="h-4 w-4 text-emerald-400 dark:text-white" />
           {toastMsg}
         </div>
@@ -1165,6 +1468,17 @@ export function WorkspaceApp({
         devices={bootstrap.myDevices}
         currentDeviceId={device.id}
         onDevicesChanged={onRefreshBootstrap}
+      />
+      <PinSettingsModal
+        open={pinModalOpen}
+        hasPin={Boolean(user.hasPin)}
+        onClose={() => setPinModalOpen(false)}
+        onUpdated={async () => {
+          sessionStorage.setItem(`n97_pin_unlocked_${user.id}`, "1");
+          await onRefreshBootstrap();
+        }}
+        onLockNow={onLockNow}
+        onNotify={showToast}
       />
       {showAdminConsole && (
         <AdminPanel

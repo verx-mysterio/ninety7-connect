@@ -3,6 +3,7 @@
 import { AlertTriangle, ArrowRight, KeyRound, Lock, RefreshCw, School, ShieldCheck } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
+import { PinLockScreen } from "@/components/PinModal";
 import { WorkspaceApp } from "@/components/WorkspaceApp";
 import type { BootstrapPayload } from "@/lib/types";
 
@@ -23,6 +24,7 @@ export default function HomePage() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [revokedNow, setRevokedNow] = useState(false);
+  const [pinUnlocked, setPinUnlocked] = useState(false);
 
   // Setup state
   const [schoolName, setSchoolName] = useState("Ninety7 School");
@@ -48,8 +50,17 @@ export default function HomePage() {
         throw new Error(data?.error || `Server error (${res.status})`);
       }
       if (data) {
-        setBootstrap(data as BootstrapPayload);
-        if (data.revoked) setRevokedNow(true);
+        const payload = data as BootstrapPayload;
+        setBootstrap(payload);
+        if (payload.revoked) setRevokedNow(true);
+        if (payload.user) {
+          const unlockKey = `n97_pin_unlocked_${payload.user.id}`;
+          if (!payload.user.hasPin || sessionStorage.getItem(unlockKey) === "1") {
+            setPinUnlocked(true);
+          } else {
+            setPinUnlocked(false);
+          }
+        }
       }
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : "Failed to connect to server.");
@@ -310,11 +321,30 @@ export default function HomePage() {
 
   if (!bootstrap?.authenticated) return null;
 
+  if (bootstrap.user?.hasPin && !pinUnlocked) {
+    return (
+      <PinLockScreen
+        userName={bootstrap.user.name}
+        schoolName={bootstrap.workspace?.schoolName || "Ninety7 Connect"}
+        onUnlocked={() => {
+          sessionStorage.setItem(`n97_pin_unlocked_${bootstrap.user!.id}`, "1");
+          setPinUnlocked(true);
+        }}
+      />
+    );
+  }
+
   return (
     <WorkspaceApp
       bootstrap={bootstrap}
       onRefreshBootstrap={loadBootstrap}
       onRevoked={() => setRevokedNow(true)}
+      onLockNow={() => {
+        if (bootstrap.user) {
+          sessionStorage.removeItem(`n97_pin_unlocked_${bootstrap.user.id}`);
+        }
+        setPinUnlocked(false);
+      }}
     />
   );
 }

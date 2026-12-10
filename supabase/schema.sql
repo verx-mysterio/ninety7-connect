@@ -22,6 +22,7 @@ create table if not exists users (
   name text not null,
   role text not null check (role in ('admin', 'staff')),
   custom_role_id text references custom_roles(id) on delete set null,
+  pin_hash text,
   title text not null default 'Office Staff',
   status text not null default 'active' check (status in ('active', 'revoked')),
   created_at timestamptz not null default now(),
@@ -29,6 +30,7 @@ create table if not exists users (
 );
 
 alter table users add column if not exists custom_role_id text references custom_roles(id) on delete set null;
+alter table users add column if not exists pin_hash text;
 
 create table if not exists devices (
   id text primary key,
@@ -98,6 +100,16 @@ create table if not exists items (
 );
 
 create index if not exists idx_items_scope_created on items(scope_type, scope_id, created_at desc);
+
+create table if not exists item_reactions (
+  item_id text not null references items(id) on delete cascade,
+  user_id text not null references users(id) on delete cascade,
+  reaction text not null,
+  created_at timestamptz not null default now(),
+  primary key (item_id, user_id, reaction)
+);
+
+create index if not exists idx_item_reactions_item_id on item_reactions(item_id);
 
 -- Ensure service_role has full access and keep tables private from public anon access
 grant usage on schema public to service_role;

@@ -10,12 +10,14 @@ import type {
   Device,
   Invite,
   Item,
+  ItemReactionSummary,
   ItemType,
   ItemWithSender,
   Role,
   Room,
   ScopeType,
   StaffWithDevices,
+  StorageUsage,
   User,
   Workspace,
 } from "@/lib/types";
@@ -158,9 +160,20 @@ export class LocalStore implements DataStore {
       );
 
       create index if not exists idx_items_scope_created on items(scope_type, scope_id, created_at desc);
+
+      create table if not exists item_reactions (
+        item_id text not null references items(id) on delete cascade,
+        user_id text not null references users(id) on delete cascade,
+        reaction text not null,
+        created_at text not null,
+        primary key (item_id, user_id, reaction)
+      );
+
+      create index if not exists idx_item_reactions_item_id on item_reactions(item_id);
     `);
 
     this.ensureColumn("users", "custom_role_id", "text references custom_roles(id) on delete set null");
+    this.ensureColumn("users", "pin_hash", "text");
     this.ensureColumn("invites", "custom_role_id", "text references custom_roles(id) on delete set null");
     this.seedBuiltinRoles();
   }
@@ -222,6 +235,7 @@ export class LocalStore implements DataStore {
       permissions: meta.permissions,
       title: String(row.title),
       status: row.status as User["status"],
+      hasPin: Boolean(row.pin_hash),
       createdAt: String(row.created_at),
       revokedAt: row.revoked_at ? String(row.revoked_at) : null,
     };
@@ -276,9 +290,52 @@ export class LocalStore implements DataStore {
     };
   }
 
-  private mapItemWithSender(row: Record<string, unknown>): ItemWithSender {
+  private getReactionsMapSync(itemIds: string[]): Map<string, ItemReactionSummary[]> {
+    const map = new Map<string, ItemReactionSummary[]>();
+    if (itemIds.length === 0) return map;
+
+    const placeholders = itemIds.map(() => "?").join(",");
+    const rows = this.db
+      .prepare(
+        `select ir.item_id, ir.user_id, ir.reaction, u.name as user_name
+         from item_reactions ir
+         join users u on u.id = ir.user_id
+         where ir.item_id in (${placeholders})
+         order by ir.created_at asc`
+      )
+      .all(...itemIds) as Array<Record<string, unknown>>;
+
+    for (const row of rows) {
+      const itemId = String(row.item_id);
+      const reaction = String(row.reaction);
+      const userId = String(row.user_id);
+      const userName = String(row.user_name || "Staff");
+
+      let list = map.get(itemId);
+      if (!list) {
+        list = [];
+        map.set(itemId, list);
+      }
+      let group = list.find((g) => g.reaction === reaction);
+      if (!group) {
+        group = { reaction, count: 0, userIds: [], userNames: [] };
+        list.push(group);
+      }
+      group.count += 1;
+      group.userIds.push(userId);
+      group.userNames.push(userName);
+    }
+
+    return map;
+  }
+
+  private mapItemWithSender(
+    row: Record<string, unknown>,
+    reactionsMap?: Map<string, ItemReactionSummary[]>
+  ): ItemWithSender {
+    const id = String(row.id);
     return {
-      id: String(row.id),
+      id,
       scopeType: row.scope_type as ScopeType,
       scopeId: String(row.scope_id),
       senderUserId: String(row.sender_user_id),
@@ -293,6 +350,7 @@ export class LocalStore implements DataStore {
       senderName: String(row.sender_name || "Staff"),
       senderTitle: String(row.sender_title || "Office Staff"),
       senderDeviceLabel: row.sender_device_label ? String(row.sender_device_label) : null,
+      reactions: reactionsMap?.get(id) || [],
     };
   }
 
@@ -431,7 +489,7 @@ export class LocalStore implements DataStore {
         `select
           d.id as d_id, d.user_id as d_user_id, d.label as d_label, d.platform as d_platform,
           d.last_seen_at as d_last_seen_at, d.created_at as d_created_at, d.revoked_at as d_revoked_at,
-          u.id as u_id, u.name as u_name, u.role as u_role, u.custom_role_id as u_custom_role_id, u.title as u_title,
+          u.id as u_id, u.name as u_name, u.role as u_role, u.custom_role_id as u_custom_role_id, u.pin_hash as u_pin_hash, u.title as u_title,
           u.status as u_status, u.created_at as u_created_at, u.revoked_at as u_revoked_at
         from devices d
         join users u on u.id = d.user_id
@@ -462,6 +520,7 @@ export class LocalStore implements DataStore {
         permissions: meta.permissions,
         title: String(row.u_title),
         status: row.u_status as User["status"],
+        hasPin: Boolean(row.u_pin_hash),
         createdAt: String(row.u_created_at),
         revokedAt: null,
       },
@@ -588,6 +647,38 @@ export class LocalStore implements DataStore {
       .run(effectiveRole, params.customRoleId, userId);
     if (res.changes === 0) return null;
     return this.getUserById(userId);
+  }
+
+  async setUserPin(userId: string, pinHash: string | null): Promise<boolean> {
+    const res = this.db
+      .prepare("update users set pin_hash = ? where id = ?")
+      .run(pinHash, userId);
+    return res.changes > 0;
+  }
+
+  async verifyUserPin(userId: string, pinHash: string): Promise<boolean> {
+    const row = this.db
+      .prepare("select pin_hash from users where id = ? and status = 'active'")
+      .get(userId) as Record<string, unknown> | undefined;
+    if (!row || !row.pin_hash) return false;
+    return String(row.pin_hash) === pinHash;
+  }
+
+  async getStorageUsage(): Promise<StorageUsage> {
+    const row = this.db
+      .prepare("select coalesce(sum(file_size), 0) as total_bytes from items")
+      .get() as Record<string, unknown> | undefined;
+    const usedBytes = Number(row?.total_bytes || 0);
+    const quotaMb = Number(process.env.STORAGE_QUOTA_MB || "5120");
+    const quotaBytes = Math.max(1, quotaMb * 1024 * 1024);
+    const remainingBytes = Math.max(0, quotaBytes - usedBytes);
+    const remainingPercent = Number(((remainingBytes / quotaBytes) * 100).toFixed(1));
+    return {
+      usedBytes,
+      quotaBytes,
+      remainingBytes,
+      remainingPercent,
+    };
   }
 
   async listRoles(): Promise<CustomRole[]> {
@@ -1135,7 +1226,8 @@ export class LocalStore implements DataStore {
       )
       .all(...args) as Array<Record<string, unknown>>;
 
-    return rows.map((r) => this.mapItemWithSender(r));
+    const reactionsMap = this.getReactionsMapSync(rows.map((r) => String(r.id)));
+    return rows.map((r) => this.mapItemWithSender(r, reactionsMap));
   }
 
   async getItemById(itemId: string): Promise<ItemWithSender | null> {
@@ -1148,7 +1240,9 @@ export class LocalStore implements DataStore {
          where i.id = ?`
       )
       .get(itemId) as Record<string, unknown> | undefined;
-    return row ? this.mapItemWithSender(row) : null;
+    if (!row) return null;
+    const reactionsMap = this.getReactionsMapSync([itemId]);
+    return this.mapItemWithSender(row, reactionsMap);
   }
 
   async createItem(params: CreateItemParams): Promise<ItemWithSender> {
@@ -1188,6 +1282,33 @@ export class LocalStore implements DataStore {
     if (!existing) return null;
     this.db.prepare("delete from items where id = ?").run(itemId);
     return existing;
+  }
+
+  async toggleReaction(params: {
+    itemId: string;
+    userId: string;
+    reaction: string;
+  }): Promise<ItemReactionSummary[]> {
+    const existing = this.db
+      .prepare(
+        "select 1 from item_reactions where item_id = ? and user_id = ? and reaction = ?"
+      )
+      .get(params.itemId, params.userId, params.reaction);
+
+    if (existing) {
+      this.db
+        .prepare("delete from item_reactions where item_id = ? and user_id = ? and reaction = ?")
+        .run(params.itemId, params.userId, params.reaction);
+    } else {
+      this.db
+        .prepare(
+          "insert into item_reactions (item_id, user_id, reaction, created_at) values (?, ?, ?, ?)"
+        )
+        .run(params.itemId, params.userId, params.reaction, new Date().toISOString());
+    }
+
+    const reactionsMap = this.getReactionsMapSync([params.itemId]);
+    return reactionsMap.get(params.itemId) || [];
   }
 
   async createUploadTarget(params: {

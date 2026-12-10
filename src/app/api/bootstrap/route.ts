@@ -15,6 +15,7 @@ export async function GET(req: Request) {
         configured: false,
         authenticated: false,
         storageMode: store.mode,
+        storageUsage: null,
         workspace: null,
         user: null,
         device: null,
@@ -32,6 +33,7 @@ export async function GET(req: Request) {
         authenticated: false,
         revoked,
         storageMode: store.mode,
+        storageUsage: null,
         workspace,
         user: null,
         device: null,
@@ -44,16 +46,18 @@ export async function GET(req: Request) {
       return res;
     }
 
-    const [myDevices, rooms, staff] = await Promise.all([
+    const [myDevices, rooms, staff, storageUsage] = await Promise.all([
       store.listMyDevices(session.user.id),
       store.listRoomsForUser(session.user.id, session.user.role),
       store.listActiveStaff(),
+      store.getStorageUsage(),
     ]);
 
     const payload: BootstrapPayload = {
       configured: true,
       authenticated: true,
       storageMode: store.mode,
+      storageUsage,
       workspace: session.workspace,
       user: session.user,
       device: session.device,

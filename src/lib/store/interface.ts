@@ -5,12 +5,14 @@ import type {
   Invite,
   InviteKind,
   Item,
+  ItemReactionSummary,
   ItemType,
   ItemWithSender,
   Role,
   Room,
   ScopeType,
   StaffWithDevices,
+  StorageUsage,
   User,
   Workspace,
 } from "@/lib/types";
@@ -82,6 +84,9 @@ export interface DataStore {
     userId: string,
     params: { role: Role; customRoleId: string | null }
   ): Promise<User | null>;
+  setUserPin(userId: string, pinHash: string | null): Promise<boolean>;
+  verifyUserPin(userId: string, pinHash: string): Promise<boolean>;
+  getStorageUsage(): Promise<StorageUsage>;
 
   listRoles(): Promise<CustomRole[]>;
   createRole(params: {
@@ -143,6 +148,11 @@ export interface DataStore {
   getItemById(itemId: string): Promise<ItemWithSender | null>;
   createItem(params: CreateItemParams): Promise<ItemWithSender>;
   deleteItem(itemId: string): Promise<Item | null>;
+  toggleReaction(params: {
+    itemId: string;
+    userId: string;
+    reaction: string;
+  }): Promise<ItemReactionSummary[]>;
 
   createUploadTarget(params: {
     fileName: string;

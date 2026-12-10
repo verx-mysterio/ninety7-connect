@@ -276,4 +276,54 @@ describe("Ninety7 Connect LocalStore & Auth Lifecycle", () => {
     expect(roomDeleted).toBe(true);
     expect(fs.existsSync(fileTarget.filePath)).toBe(false);
   });
+
+  it("supports Super Fire reactions, storage usage calculation, and 4-digit PIN lock", async () => {
+    const setup = await store.setupWorkspace({
+      schoolName: "Ninety7 High",
+      adminName: "Principal",
+      adminTitle: "Admin",
+      deviceLabel: "Office PC",
+      platform: "Windows PC",
+    });
+
+    const msg = await store.createItem({
+      scopeType: "personal",
+      scopeId: setup.user.id,
+      senderUserId: setup.user.id,
+      senderDeviceId: setup.device.id,
+      itemType: "text",
+      textContent: "Fire test message",
+    });
+
+    const afterAdd = await store.toggleReaction({
+      itemId: msg.id,
+      userId: setup.user.id,
+      reaction: "super_fire",
+    });
+    expect(afterAdd.length).toBe(1);
+    expect(afterAdd[0].reaction).toBe("super_fire");
+    expect(afterAdd[0].count).toBe(1);
+
+    const afterRemove = await store.toggleReaction({
+      itemId: msg.id,
+      userId: setup.user.id,
+      reaction: "super_fire",
+    });
+    expect(afterRemove.length).toBe(0);
+
+    const usageBefore = await store.getStorageUsage();
+    expect(usageBefore.remainingPercent).toBe(100);
+
+    const pinHash = sha256("n97_pin:1234");
+    await store.setUserPin(setup.user.id, pinHash);
+    expect(await store.verifyUserPin(setup.user.id, pinHash)).toBe(true);
+    expect(await store.verifyUserPin(setup.user.id, sha256("n97_pin:0000"))).toBe(false);
+
+    const userWithPin = await store.getUserById(setup.user.id);
+    expect(userWithPin?.hasPin).toBe(true);
+
+    await store.setUserPin(setup.user.id, null);
+    const userWithoutPin = await store.getUserById(setup.user.id);
+    expect(userWithoutPin?.hasPin).toBe(false);
+  });
 });

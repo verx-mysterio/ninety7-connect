@@ -7,12 +7,14 @@ import type {
   Device,
   Invite,
   Item,
+  ItemReactionSummary,
   ItemType,
   ItemWithSender,
   Role,
   Room,
   ScopeType,
   StaffWithDevices,
+  StorageUsage,
   User,
   Workspace,
 } from "@/lib/types";
@@ -102,6 +104,7 @@ export class SupabaseStore implements DataStore {
       permissions: meta.permissions,
       title: String(row.title || "Office Staff"),
       status: row.status as User["status"],
+      hasPin: Boolean(row.pin_hash),
       createdAt: String(row.created_at),
       revokedAt: row.revoked_at ? String(row.revoked_at) : null,
     };
@@ -469,6 +472,54 @@ export class SupabaseStore implements DataStore {
     if (!data) return null;
     const roles = await this.getRolesSafe();
     return this.mapUser(data as Record<string, unknown>, roles);
+  }
+
+  async setUserPin(userId: string, pinHash: string | null): Promise<boolean> {
+    const { data, error } = await this.client
+      .from("users")
+      .update({ pin_hash: pinHash })
+      .eq("id", userId)
+      .select("id");
+    if (error) throw error;
+    return Boolean(data && data.length > 0);
+  }
+
+  async verifyUserPin(userId: string, pinHash: string): Promise<boolean> {
+    const { data, error } = await this.client
+      .from("users")
+      .select("pin_hash")
+      .eq("id", userId)
+      .eq("status", "active")
+      .maybeSingle();
+    if (error || !data || !data.pin_hash) return false;
+    return String(data.pin_hash) === pinHash;
+  }
+
+  async getStorageUsage(): Promise<StorageUsage> {
+    let usedBytes = 0;
+    try {
+      const { data, error } = await this.client
+        .from("items")
+        .select("file_size")
+        .not("file_size", "is", null);
+      if (!error && data) {
+        for (const row of data) {
+          usedBytes += Number(row.file_size || 0);
+        }
+      }
+    } catch {
+      usedBytes = 0;
+    }
+    const quotaMb = Number(process.env.STORAGE_QUOTA_MB || "1024");
+    const quotaBytes = Math.max(1, quotaMb * 1024 * 1024);
+    const remainingBytes = Math.max(0, quotaBytes - usedBytes);
+    const remainingPercent = Number(((remainingBytes / quotaBytes) * 100).toFixed(1));
+    return {
+      usedBytes,
+      quotaBytes,
+      remainingBytes,
+      remainingPercent,
+    };
   }
 
   async listRoles(): Promise<CustomRole[]> {
@@ -968,6 +1019,48 @@ export class SupabaseStore implements DataStore {
     };
   }
 
+  private async getReactionsMapSafe(itemIds: string[]): Promise<Map<string, ItemReactionSummary[]>> {
+    const map = new Map<string, ItemReactionSummary[]>();
+    if (itemIds.length === 0) return map;
+
+    try {
+      const { data, error } = await this.client
+        .from("item_reactions")
+        .select("item_id, user_id, reaction, user:users!user_id(name)")
+        .in("item_id", itemIds)
+        .order("created_at", { ascending: true });
+
+      if (error || !data) return map;
+
+      for (const row of data) {
+        const r = row as Record<string, unknown>;
+        const itemId = String(r.item_id);
+        const reaction = String(r.reaction);
+        const userId = String(r.user_id);
+        const u = (r.user as Record<string, unknown> | null) || {};
+        const userName = String(u.name || "Staff");
+
+        let list = map.get(itemId);
+        if (!list) {
+          list = [];
+          map.set(itemId, list);
+        }
+        let group = list.find((g) => g.reaction === reaction);
+        if (!group) {
+          group = { reaction, count: 0, userIds: [], userNames: [] };
+          list.push(group);
+        }
+        group.count += 1;
+        group.userIds.push(userId);
+        group.userNames.push(userName);
+      }
+    } catch {
+      // Gracefully ignore if item_reactions table is not yet migrated
+    }
+
+    return map;
+  }
+
   async listItems(params: {
     scopeType: ScopeType;
     scopeId: string;
@@ -990,12 +1083,16 @@ export class SupabaseStore implements DataStore {
     const { data, error } = await q;
     if (error) throw error;
 
+    const itemIds = (data || []).map((r) => String((r as Record<string, unknown>).id));
+    const reactionsMap = await this.getReactionsMapSafe(itemIds);
+
     const mapped: ItemWithSender[] = (data || []).map((row) => {
       const r = row as Record<string, unknown>;
       const sender = (r.sender as Record<string, unknown> | null) || {};
       const device = (r.device as Record<string, unknown> | null) || {};
+      const id = String(r.id);
       return {
-        id: String(r.id),
+        id,
         scopeType: r.scope_type as ScopeType,
         scopeId: String(r.scope_id),
         senderUserId: String(r.sender_user_id),
@@ -1010,6 +1107,7 @@ export class SupabaseStore implements DataStore {
         senderName: String(sender.name || "Staff"),
         senderTitle: String(sender.title || "Office Staff"),
         senderDeviceLabel: device.label ? String(device.label) : null,
+        reactions: reactionsMap.get(id) || [],
       };
     });
 
@@ -1037,6 +1135,7 @@ export class SupabaseStore implements DataStore {
     const r = data as Record<string, unknown>;
     const sender = (r.sender as Record<string, unknown> | null) || {};
     const device = (r.device as Record<string, unknown> | null) || {};
+    const reactionsMap = await this.getReactionsMapSafe([itemId]);
     return {
       id: String(r.id),
       scopeType: r.scope_type as ScopeType,
@@ -1053,6 +1152,7 @@ export class SupabaseStore implements DataStore {
       senderName: String(sender.name || "Staff"),
       senderTitle: String(sender.title || "Office Staff"),
       senderDeviceLabel: device.label ? String(device.label) : null,
+      reactions: reactionsMap.get(itemId) || [],
     };
   }
 
@@ -1085,6 +1185,40 @@ export class SupabaseStore implements DataStore {
     const { error } = await this.client.from("items").delete().eq("id", itemId);
     if (error) throw error;
     return existing;
+  }
+
+  async toggleReaction(params: {
+    itemId: string;
+    userId: string;
+    reaction: string;
+  }): Promise<ItemReactionSummary[]> {
+    const { data: existing } = await this.client
+      .from("item_reactions")
+      .select("item_id")
+      .eq("item_id", params.itemId)
+      .eq("user_id", params.userId)
+      .eq("reaction", params.reaction)
+      .maybeSingle();
+
+    if (existing) {
+      await this.client
+        .from("item_reactions")
+        .delete()
+        .eq("item_id", params.itemId)
+        .eq("user_id", params.userId)
+        .eq("reaction", params.reaction);
+    } else {
+      const { error } = await this.client.from("item_reactions").insert({
+        item_id: params.itemId,
+        user_id: params.userId,
+        reaction: params.reaction,
+        created_at: new Date().toISOString(),
+      });
+      if (error) throw error;
+    }
+
+    const reactionsMap = await this.getReactionsMapSafe([params.itemId]);
+    return reactionsMap.get(params.itemId) || [];
   }
 
   async createUploadTarget(params: {
