@@ -1,0 +1,110 @@
+export type Role = "admin" | "staff";
+export type UserStatus = "active" | "revoked";
+export type ScopeType = "personal" | "room" | "dm";
+export type ItemType = "text" | "image" | "video" | "pdf" | "file";
+export type InviteKind = "join_user" | "link_device";
+
+export interface Workspace {
+  id: string;
+  schoolName: string;
+  createdAt: string;
+}
+
+export interface User {
+  id: string;
+  name: string;
+  role: Role;
+  title: string;
+  status: UserStatus;
+  createdAt: string;
+  revokedAt: string | null;
+}
+
+export interface Device {
+  id: string;
+  userId: string;
+  label: string;
+  platform: string;
+  lastSeenAt: string;
+  createdAt: string;
+  revokedAt: string | null;
+}
+
+export interface Room {
+  id: string;
+  name: string;
+  slug: string;
+  description: string;
+  isDefault: boolean;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface Invite {
+  id: string;
+  code: string;
+  kind: InviteKind;
+  label: string;
+  role: Role;
+  targetUserId: string | null;
+  roomIds: string[];
+  maxUses: number | null;
+  useCount: number;
+  expiresAt: string | null;
+  revokedAt: string | null;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface Item {
+  id: string;
+  scopeType: ScopeType;
+  scopeId: string;
+  senderUserId: string;
+  senderDeviceId: string | null;
+  itemType: ItemType;
+  textContent: string | null;
+  fileName: string | null;
+  fileSize: number | null;
+  mimeType: string | null;
+  storageKey: string | null;
+  createdAt: string;
+}
+
+export interface ItemWithSender extends Item {
+  senderName: string;
+  senderTitle: string;
+  senderDeviceLabel: string | null;
+}
+
+export interface StaffWithDevices extends User {
+  devices: Device[];
+  roomIds: string[];
+}
+
+export interface SessionContext {
+  workspace: Workspace;
+  user: User;
+  device: Device;
+}
+
+export interface BootstrapPayload {
+  configured: boolean;
+  authenticated: boolean;
+  revoked?: boolean;
+  storageMode: "local" | "supabase";
+  workspace: Workspace | null;
+  user: User | null;
+  device: Device | null;
+  myDevices: Device[];
+  rooms: Room[];
+  staff: Array<Pick<User, "id" | "name" | "title" | "role" | "status">>;
+}
+
+export type RealtimeEvent =
+  | { type: "connected"; deviceId: string; userId: string }
+  | { type: "item:created"; item: ItemWithSender }
+  | { type: "item:deleted"; itemId: string; scopeType: ScopeType; scopeId: string }
+  | { type: "device:revoked"; deviceId: string; userId: string }
+  | { type: "user:revoked"; userId: string }
+  | { type: "workspace:updated" };
