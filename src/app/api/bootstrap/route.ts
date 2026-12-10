@@ -6,66 +6,76 @@ import type { BootstrapPayload } from "@/lib/types";
 export const dynamic = "force-dynamic";
 
 export async function GET(req: Request) {
-  const store = getStore();
-  const workspace = await store.getWorkspace();
+  try {
+    const store = getStore();
+    const workspace = await store.getWorkspace();
 
-  if (!workspace) {
-    const payload: BootstrapPayload = {
-      configured: false,
-      authenticated: false,
-      storageMode: store.mode,
-      workspace: null,
-      user: null,
-      device: null,
-      myDevices: [],
-      rooms: [],
-      staff: [],
-    };
-    return NextResponse.json(payload);
-  }
+    if (!workspace) {
+      const payload: BootstrapPayload = {
+        configured: false,
+        authenticated: false,
+        storageMode: store.mode,
+        workspace: null,
+        user: null,
+        device: null,
+        myDevices: [],
+        rooms: [],
+        staff: [],
+      };
+      return NextResponse.json(payload);
+    }
 
-  const { session, revoked } = await resolveSession(req);
-  if (!session) {
+    const { session, revoked } = await resolveSession(req);
+    if (!session) {
+      const payload: BootstrapPayload = {
+        configured: true,
+        authenticated: false,
+        revoked,
+        storageMode: store.mode,
+        workspace,
+        user: null,
+        device: null,
+        myDevices: [],
+        rooms: [],
+        staff: [],
+      };
+      const res = NextResponse.json(payload);
+      if (revoked) clearDeviceCookie(res);
+      return res;
+    }
+
+    const [myDevices, rooms, staff] = await Promise.all([
+      store.listMyDevices(session.user.id),
+      store.listRoomsForUser(session.user.id, session.user.role),
+      store.listActiveStaff(),
+    ]);
+
     const payload: BootstrapPayload = {
       configured: true,
-      authenticated: false,
-      revoked,
+      authenticated: true,
       storageMode: store.mode,
-      workspace,
-      user: null,
-      device: null,
-      myDevices: [],
-      rooms: [],
-      staff: [],
+      workspace: session.workspace,
+      user: session.user,
+      device: session.device,
+      myDevices,
+      rooms,
+      staff: staff.map((s) => ({
+        id: s.id,
+        name: s.name,
+        title: s.title,
+        role: s.role,
+        status: s.status,
+      })),
     };
-    const res = NextResponse.json(payload);
-    if (revoked) clearDeviceCookie(res);
-    return res;
+
+    return NextResponse.json(payload);
+  } catch (err) {
+    const message =
+      err instanceof Error
+        ? err.message
+        : typeof err === "object" && err !== null && "message" in err
+        ? String((err as { message: unknown }).message)
+        : "Failed to initialize Ninety7 Connect backend.";
+    return NextResponse.json({ error: message }, { status: 500 });
   }
-
-  const [myDevices, rooms, staff] = await Promise.all([
-    store.listMyDevices(session.user.id),
-    store.listRoomsForUser(session.user.id, session.user.role),
-    store.listActiveStaff(),
-  ]);
-
-  const payload: BootstrapPayload = {
-    configured: true,
-    authenticated: true,
-    storageMode: store.mode,
-    workspace: session.workspace,
-    user: session.user,
-    device: session.device,
-    myDevices,
-    rooms,
-    staff: staff.map((s) => ({
-      id: s.id,
-      name: s.name,
-      title: s.title,
-      role: s.role,
-      status: s.status,
-    })),
-  };
-
-  return NextResponse.json(payload);
 }

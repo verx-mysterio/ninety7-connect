@@ -20,6 +20,10 @@ export function getStore(): DataStore {
       serviceKey,
       process.env.SUPABASE_STORAGE_BUCKET?.trim() || "ninety7-files"
     );
+  } else if (process.env.VERCEL === "1") {
+    throw new Error(
+      "Missing Supabase environment variables in Vercel. Add NEXT_PUBLIC_SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in Vercel Project Settings -> Environment Variables, then redeploy."
+    );
   } else {
     globalForStore.__ninety7Store = new LocalStore();
   }

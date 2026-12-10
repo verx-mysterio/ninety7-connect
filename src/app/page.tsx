@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowRight, KeyRound, Lock, School, ShieldCheck } from "lucide-react";
+import { AlertTriangle, ArrowRight, KeyRound, Lock, RefreshCw, School, ShieldCheck } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import { WorkspaceApp } from "@/components/WorkspaceApp";
@@ -21,6 +21,7 @@ export default function HomePage() {
   const router = useRouter();
   const [bootstrap, setBootstrap] = useState<BootstrapPayload | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [revokedNow, setRevokedNow] = useState(false);
 
   // Setup state
@@ -39,13 +40,19 @@ export default function HomePage() {
   }, []);
 
   const loadBootstrap = useCallback(async () => {
+    setLoadError(null);
     try {
       const res = await fetch("/api/bootstrap", { cache: "no-store" });
-      if (res.ok) {
-        const data = (await res.json()) as BootstrapPayload;
-        setBootstrap(data);
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        throw new Error(data?.error || `Server error (${res.status})`);
+      }
+      if (data) {
+        setBootstrap(data as BootstrapPayload);
         if (data.revoked) setRevokedNow(true);
       }
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : "Failed to connect to server.");
     } finally {
       setLoading(false);
     }
@@ -259,6 +266,43 @@ export default function HomePage() {
               <ArrowRight className="h-4 w-4" />
             </button>
           </form>
+        </div>
+      </div>
+    );
+  }
+
+  if (loadError || !bootstrap) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-50 p-4">
+        <div className="w-full max-w-md rounded-3xl border border-amber-200 bg-white p-8 shadow-xl">
+          <div className="mb-4 flex items-center gap-3">
+            <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-100 text-amber-600">
+              <AlertTriangle className="h-6 w-6" />
+            </div>
+            <div>
+              <h1 className="text-lg font-bold text-slate-900">Setup Check Needed</h1>
+              <p className="text-xs text-slate-500">Ninety7 Connect could not reach the database</p>
+            </div>
+          </div>
+          <div className="rounded-xl bg-slate-50 p-3 font-mono text-xs text-rose-700 break-words">
+            {loadError || "Empty response from /api/bootstrap."}
+          </div>
+          <p className="mt-3 text-xs text-slate-600">
+            Make sure you ran <code>supabase/schema.sql</code> in Supabase SQL Editor and added{" "}
+            <code>NEXT_PUBLIC_SUPABASE_URL</code> + <code>SUPABASE_SERVICE_ROLE_KEY</code> in
+            Vercel Environment Variables, then redeploy.
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              setLoading(true);
+              loadBootstrap();
+            }}
+            className="mt-5 flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700"
+          >
+            <RefreshCw className="h-4 w-4" />
+            Retry Connection
+          </button>
         </div>
       </div>
     );
