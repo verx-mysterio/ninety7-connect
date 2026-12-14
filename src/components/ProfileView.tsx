@@ -16,8 +16,11 @@ import {
   Smartphone,
   Sun,
   Trash2,
+  Volume2,
+  VolumeX,
 } from "lucide-react";
 import { useState } from "react";
+import { CHAT_WALLPAPERS, type ChatWallpaperId } from "@/lib/sound";
 import type { BootstrapPayload, Invite } from "@/lib/types";
 import { formatBytes } from "@/lib/utils";
 import { QrCodeBox } from "./QrCodeBox";
@@ -26,10 +29,14 @@ interface ProfileViewProps {
   bootstrap: BootstrapPayload;
   darkMode: boolean;
   alertsEnabled: boolean;
+  soundEnabled: boolean;
+  wallpaper: ChatWallpaperId;
   canInstallPwa: boolean;
   showAdminConsole: boolean;
   onToggleDarkMode: () => void;
   onToggleAlerts: () => void;
+  onToggleSound: () => void;
+  onChangeWallpaper: (wp: ChatWallpaperId) => void;
   onInstallPwa: () => void;
   onOpenAppsModal: () => void;
   onOpenPinModal: () => void;
@@ -43,10 +50,14 @@ export function ProfileView({
   bootstrap,
   darkMode,
   alertsEnabled,
+  soundEnabled,
+  wallpaper,
   canInstallPwa,
   showAdminConsole,
   onToggleDarkMode,
   onToggleAlerts,
+  onToggleSound,
+  onChangeWallpaper,
   onInstallPwa,
   onOpenAppsModal,
   onOpenPinModal,
@@ -335,6 +346,45 @@ export function ProfileView({
                 </span>
                 <span className="text-[11px] text-slate-400">{alertsEnabled ? "On" : "Off"}</span>
               </button>
+
+              <button
+                type="button"
+                onClick={onToggleSound}
+                className="flex w-full items-center justify-between rounded-xl border border-slate-200 px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+              >
+                <span className="flex items-center gap-2">
+                  {soundEnabled ? (
+                    <Volume2 className="h-4 w-4 text-[#00a884]" />
+                  ) : (
+                    <VolumeX className="h-4 w-4" />
+                  )}
+                  Incoming Message Chime
+                </span>
+                <span className="text-[11px] text-slate-400">{soundEnabled ? "On" : "Muted"}</span>
+              </button>
+
+              <div className="rounded-xl border border-slate-200 p-2.5 dark:border-slate-700">
+                <div className="mb-2 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                  Chat Wallpaper
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {CHAT_WALLPAPERS.map((wp) => (
+                    <button
+                      key={wp.id}
+                      type="button"
+                      onClick={() => onChangeWallpaper(wp.id)}
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] font-medium ${
+                        wallpaper === wp.id
+                          ? "border-[#00a884] bg-[#00a884]/10 text-[#008069] dark:text-[#00a884]"
+                          : "border-slate-200 text-slate-600 dark:border-slate-700 dark:text-slate-300"
+                      }`}
+                    >
+                      <span className={`h-3 w-3 rounded-full border border-black/15 ${wp.swatch}`} />
+                      {wp.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
 
               {canInstallPwa && (
                 <button

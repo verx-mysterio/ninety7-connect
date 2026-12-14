@@ -10,6 +10,8 @@ export async function GET(req: Request) {
     const store = getStore();
     const workspace = await store.getWorkspace();
     const vapidPublicKey = process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY?.trim() || null;
+    const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim() || null;
+    const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY?.trim() || null;
 
     if (!workspace) {
       const payload: BootstrapPayload = {
@@ -65,6 +67,8 @@ export async function GET(req: Request) {
       storageMode: store.mode,
       storageUsage,
       vapidPublicKey,
+      supabaseUrl,
+      supabaseAnonKey,
       unreadCounts,
       workspace: session.workspace,
       user: session.user,
@@ -78,6 +82,7 @@ export async function GET(req: Request) {
         role: s.role,
         roleName: s.roleName,
         status: s.status,
+        lastSeenAt: s.lastSeenAt || null,
       })),
     };
 

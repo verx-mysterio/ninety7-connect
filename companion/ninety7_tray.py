@@ -1,18 +1,21 @@
 """
 Ninety7 Connect — Windows PC System Tray Companion
 Pairs permanently with a staff profile via a 8-character pairing code,
-provides 1-click clipboard sending to My Devices or Office Rooms,
+provides 1-click clipboard sending (text or screenshots) to My Devices or Office Rooms,
+global keyboard hotkey (Ctrl + Alt + 9) to send clipboard instantly from anywhere,
 1-click copy of the latest received text, and desktop toast alerts.
 """
 
 from __future__ import annotations
 
+import ctypes
+from ctypes import wintypes
+import io
 import json
 import os
 import subprocess
 import sys
 import threading
-import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, simpledialog
@@ -20,10 +23,16 @@ import webbrowser
 
 import pystray
 import requests
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageGrab
 
 CONFIG_DIR = Path.home() / ".ninety7-connect"
 CONFIG_FILE = CONFIG_DIR / "tray.json"
+
+HOTKEY_ID = 9709
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+VK_9 = 0x39
+WM_HOTKEY = 0x0312
 
 
 def read_clipboard_text() -> str:
@@ -36,6 +45,22 @@ def read_clipboard_text() -> str:
     finally:
         root.destroy()
     return text.strip()
+
+
+def read_clipboard_image_bytes() -> tuple[bytes, str] | None:
+    try:
+        clip = ImageGrab.grabclipboard()
+        if isinstance(clip, Image.Image):
+            buf = io.BytesIO()
+            clip.save(buf, format="PNG")
+            return buf.getvalue(), "screenshot-clipboard.png"
+        if isinstance(clip, list) and len(clip) > 0:
+            first_path = Path(str(clip[0]))
+            if first_path.is_file() and first_path.stat().st_size <= 25 * 1024 * 1024:
+                return first_path.read_bytes(), first_path.name
+    except Exception:
+        pass
+    return None
 
 
 def write_clipboard_text(text: str) -> None:
@@ -53,12 +78,12 @@ def write_clipboard_text(text: str) -> None:
 
 
 def build_tray_icon() -> Image.Image:
-    img = Image.new("RGBA", (64, 64), (79, 70, 229, 255))
+    img = Image.new("RGBA", (64, 64), (0, 168, 132, 255))
     draw = ImageDraw.Draw(img)
     draw.rounded_rectangle((10, 14, 54, 42), radius=10, fill=(255, 255, 255, 245))
-    draw.ellipse((20, 25, 26, 31), fill=(79, 70, 229, 255))
-    draw.ellipse((30, 25, 36, 31), fill=(79, 70, 229, 255))
-    draw.ellipse((40, 25, 46, 31), fill=(79, 70, 229, 255))
+    draw.ellipse((20, 25, 26, 31), fill=(0, 128, 105, 255))
+    draw.ellipse((30, 25, 36, 31), fill=(0, 128, 105, 255))
+    draw.ellipse((40, 25, 46, 31), fill=(0, 128, 105, 255))
     draw.rounded_rectangle((16, 48, 48, 54), radius=3, fill=(255, 255, 255, 220))
     return img
 
@@ -84,7 +109,7 @@ def pair_interactively() -> dict | None:
         server_url = simpledialog.askstring(
             "Ninety7 Connect Setup",
             "Enter your Ninety7 Connect Server URL:",
-            initialvalue="http://localhost:3000",
+            initialvalue="https://ninety7-connect-wbhm.vercel.app",
             parent=root,
         )
         if not server_url:
@@ -111,7 +136,7 @@ def pair_interactively() -> dict | None:
         resp = requests.post(
             f"{server_url}/api/invites/{code.strip()}/redeem",
             json={"deviceLabel": label.strip(), "platform": "Windows Tray"},
-            headers={"User-Agent": "ninety7-tray/1.0 Windows"},
+            headers={"User-Agent": "ninety7-tray/1.1 Windows"},
             timeout=15,
         )
         if not resp.ok:
@@ -131,7 +156,8 @@ def pair_interactively() -> dict | None:
         save_config(cfg)
         messagebox.showinfo(
             "Paired Permanently",
-            f"Connected as {cfg['userName']} ({cfg['deviceLabel']}).",
+            f"Connected as {cfg['userName']} ({cfg['deviceLabel']}).\n"
+            "Shortcut: Press Ctrl + Alt + 9 anytime to send clipboard!",
             parent=root,
         )
         return cfg
@@ -149,14 +175,14 @@ class Ninety7TrayApp:
         self.icon = pystray.Icon(
             "ninety7-connect",
             build_tray_icon(),
-            f"Ninety7 Connect — {cfg['userName']}",
+            f"Ninety7 Connect — {cfg['userName']} (Ctrl+Alt+9)",
             menu=self._build_menu(),
         )
 
     def _headers(self) -> dict[str, str]:
         return {
             "Authorization": f"Bearer {self.cfg['token']}",
-            "User-Agent": "ninety7-tray/1.0 Windows",
+            "User-Agent": "ninety7-tray/1.1 Windows",
         }
 
     def _build_menu(self) -> pystray.Menu:
@@ -175,6 +201,7 @@ class Ninety7TrayApp:
                 None,
                 enabled=False,
             ),
+            pystray.MenuItem("Hotkey: Ctrl + Alt + 9 -> Send Clipboard", None, enabled=False),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
                 "Send Clipboard -> My Devices",
@@ -199,6 +226,7 @@ class Ninety7TrayApp:
                 Path(os.environ.get("ProgramFiles(x86)", "")) / "Microsoft/Edge/Application/msedge.exe",
                 Path(os.environ.get("ProgramFiles", "")) / "Microsoft/Edge/Application/msedge.exe",
                 Path(os.environ.get("ProgramFiles", "")) / "Google/Chrome/Application/chrome.exe",
+                Path(os.environ.get("LOCALAPPDATA", "")) / "Google/Chrome/Application/chrome.exe",
             ]
             for exe in candidates:
                 if exe.exists():
@@ -206,10 +234,74 @@ class Ninety7TrayApp:
                     return
         webbrowser.open(url)
 
+    def _upload_binary(self, scope_type: str, scope_id: str, data: bytes, filename: str, mime: str) -> None:
+        prep = requests.post(
+            f"{self.cfg['serverUrl']}/api/files/prepare",
+            headers=self._headers(),
+            json={
+                "scopeType": scope_type,
+                "scopeId": scope_id,
+                "fileName": filename,
+                "fileSize": len(data),
+                "mimeType": mime,
+            },
+            timeout=15,
+        )
+        if prep.status_code == 401:
+            self._handle_revoked()
+            return
+        prep.raise_for_status()
+        target = prep.json()
+        storage_key = target["storageKey"]
+
+        if target["mode"] == "direct_local":
+            up = requests.post(
+                f"{self.cfg['serverUrl']}/api/files/upload",
+                headers=self._headers(),
+                files={"file": (filename, data, mime)},
+                data={"storageKey": storage_key},
+                timeout=30,
+            )
+            up.raise_for_status()
+        else:
+            up = requests.put(
+                target["uploadUrl"],
+                data=data,
+                headers={"Content-Type": mime},
+                timeout=30,
+            )
+            up.raise_for_status()
+
+        create = requests.post(
+            f"{self.cfg['serverUrl']}/api/items",
+            headers=self._headers(),
+            json={
+                "scopeType": scope_type,
+                "scopeId": scope_id,
+                "fileName": filename,
+                "fileSize": len(data),
+                "mimeType": mime,
+                "storageKey": storage_key,
+            },
+            timeout=15,
+        )
+        create.raise_for_status()
+
     def send_clipboard(self, scope_type: str, scope_id: str, label: str) -> None:
+        img_payload = read_clipboard_image_bytes()
+        if img_payload:
+            raw_bytes, fname = img_payload
+            mime = "image/png" if fname.lower().endswith(".png") else "application/octet-stream"
+            try:
+                self._upload_binary(scope_type, scope_id, raw_bytes, fname, mime)
+                self.icon.notify(f"Sent {fname} to {label}.", "Ninety7 Connect")
+            except Exception as exc:
+                self.icon.notify(f"Upload failed: {exc}", "Ninety7 Connect")
+            return
+
         text = read_clipboard_text()
         if not text:
-            self.icon.notify("Clipboard has no text to send.", "Ninety7 Connect")
+            self.icon.notify("Clipboard has no text or screenshot.", "Ninety7 Connect")
             return
         try:
             resp = requests.post(
@@ -259,6 +351,24 @@ class Ninety7TrayApp:
             CONFIG_FILE.unlink()
         self.quit_app()
 
+    def _hotkey_loop(self) -> None:
+        if not sys.platform.startswith("win"):
+            return
+        try:
+            user32 = ctypes.windll.user32
+            if not user32.RegisterHotKey(None, HOTKEY_ID, MOD_CONTROL | MOD_ALT, VK_9):
+                return
+            msg = wintypes.MSG()
+            while not self.stop_event.is_set():
+                if user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
+                    if msg.message == WM_HOTKEY and msg.wParam == HOTKEY_ID:
+                        self.send_clipboard("personal", self.cfg["userId"], "My Devices")
+                else:
+                    self.stop_event.wait(0.12)
+            user32.UnregisterHotKey(None, HOTKEY_ID)
+        except Exception:
+            pass
+
     def _poll_loop(self) -> None:
         first_sync = True
         while not self.stop_event.is_set():
@@ -304,6 +414,8 @@ class Ninety7TrayApp:
     def run(self) -> None:
         worker = threading.Thread(target=self._poll_loop, daemon=True)
         worker.start()
+        hotkey = threading.Thread(target=self._hotkey_loop, daemon=True)
+        hotkey.start()
         self.icon.run()
 
 

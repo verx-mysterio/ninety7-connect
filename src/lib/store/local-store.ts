@@ -11,15 +11,18 @@ import type {
   Device,
   Invite,
   Item,
+  ItemAck,
   ItemReactionSummary,
   ItemReceipt,
   ItemType,
   ItemWithSender,
+  PollData,
   PushSubscriptionRecord,
   ReplyPreview,
   Role,
   Room,
   ScopeType,
+  ShareLinkRecord,
   StaffWithDevices,
   StorageUsage,
   User,
@@ -219,17 +222,51 @@ export class LocalStore implements DataStore {
       );
 
       create index if not exists idx_audit_logs_created on audit_logs(created_at desc);
+
+      create table if not exists item_acks (
+        item_id text not null references items(id) on delete cascade,
+        user_id text not null references users(id) on delete cascade,
+        acked_at text not null,
+        primary key (item_id, user_id)
+      );
+
+      create table if not exists poll_votes (
+        item_id text not null references items(id) on delete cascade,
+        user_id text not null references users(id) on delete cascade,
+        option_id text not null,
+        created_at text not null,
+        primary key (item_id, user_id)
+      );
+
+      create table if not exists item_stars (
+        item_id text not null references items(id) on delete cascade,
+        user_id text not null references users(id) on delete cascade,
+        created_at text not null,
+        primary key (item_id, user_id)
+      );
+
+      create table if not exists share_links (
+        id text primary key,
+        token text not null unique,
+        item_id text not null references items(id) on delete cascade,
+        created_by text not null references users(id) on delete cascade,
+        expires_at text not null,
+        created_at text not null
+      );
     `);
 
     this.migrateItemsConstraintIfNeeded();
     this.ensureColumn("users", "custom_role_id", "text references custom_roles(id) on delete set null");
     this.ensureColumn("users", "pin_hash", "text");
     this.ensureColumn("rooms", "auto_expire_days", "integer");
+    this.ensureColumn("rooms", "announcement_only", "integer not null default 0");
     this.ensureColumn("invites", "custom_role_id", "text references custom_roles(id) on delete set null");
     this.ensureColumn("items", "pinned_at", "text");
     this.ensureColumn("items", "pinned_by", "text");
     this.ensureColumn("items", "reply_to_item_id", "text");
     this.ensureColumn("items", "forwarded_from_name", "text");
+    this.ensureColumn("items", "allow_ack", "integer not null default 0");
+    this.ensureColumn("items", "poll_data", "text");
     this.seedBuiltinRoles();
   }
 
@@ -362,6 +399,7 @@ export class LocalStore implements DataStore {
         row.auto_expire_days === null || row.auto_expire_days === undefined
           ? null
           : Number(row.auto_expire_days),
+      announcementOnly: Boolean(row.announcement_only),
       createdBy: String(row.created_by),
       createdAt: String(row.created_at),
     };
@@ -494,12 +532,92 @@ export class LocalStore implements DataStore {
     return map;
   }
 
+  private getAcksMapSync(itemIds: string[]): Map<string, ItemAck[]> {
+    const map = new Map<string, ItemAck[]>();
+    if (itemIds.length === 0) return map;
+    const placeholders = itemIds.map(() => "?").join(",");
+    const rows = this.db
+      .prepare(
+        `select ia.item_id, ia.user_id, ia.acked_at, u.name as user_name
+         from item_acks ia
+         join users u on u.id = ia.user_id
+         where ia.item_id in (${placeholders})
+         order by ia.acked_at asc`
+      )
+      .all(...itemIds) as Array<Record<string, unknown>>;
+    for (const row of rows) {
+      const itemId = String(row.item_id);
+      let list = map.get(itemId);
+      if (!list) {
+        list = [];
+        map.set(itemId, list);
+      }
+      list.push({
+        userId: String(row.user_id),
+        userName: String(row.user_name || "Staff"),
+        ackedAt: String(row.acked_at),
+      });
+    }
+    return map;
+  }
+
+  private getPollVotesMapSync(
+    itemIds: string[]
+  ): Map<string, Map<string, Array<{ userId: string; userName: string }>>> {
+    const map = new Map<string, Map<string, Array<{ userId: string; userName: string }>>>();
+    if (itemIds.length === 0) return map;
+    const placeholders = itemIds.map(() => "?").join(",");
+    const rows = this.db
+      .prepare(
+        `select pv.item_id, pv.option_id, pv.user_id, u.name as user_name
+         from poll_votes pv
+         join users u on u.id = pv.user_id
+         where pv.item_id in (${placeholders})
+         order by pv.created_at asc`
+      )
+      .all(...itemIds) as Array<Record<string, unknown>>;
+    for (const row of rows) {
+      const itemId = String(row.item_id);
+      const optId = String(row.option_id);
+      let optMap = map.get(itemId);
+      if (!optMap) {
+        optMap = new Map();
+        map.set(itemId, optMap);
+      }
+      let voters = optMap.get(optId);
+      if (!voters) {
+        voters = [];
+        optMap.set(optId, voters);
+      }
+      voters.push({ userId: String(row.user_id), userName: String(row.user_name || "Staff") });
+    }
+    return map;
+  }
+
+  private getStarredSetSync(itemIds: string[], requesterUserId?: string): Set<string> {
+    const set = new Set<string>();
+    if (!requesterUserId || itemIds.length === 0) return set;
+    const placeholders = itemIds.map(() => "?").join(",");
+    const rows = this.db
+      .prepare(
+        `select item_id from item_stars where user_id = ? and item_id in (${placeholders})`
+      )
+      .all(requesterUserId, ...itemIds) as Array<Record<string, unknown>>;
+    for (const row of rows) {
+      set.add(String(row.item_id));
+    }
+    return set;
+  }
+
   private mapItemWithSender(
     row: Record<string, unknown>,
     reactionsMap?: Map<string, ItemReactionSummary[]>,
     receiptsMap?: Map<string, ItemReceipt[]>,
     replyMap?: Map<string, ReplyPreview>,
-    roles?: CustomRole[]
+    roles?: CustomRole[],
+    acksMap?: Map<string, ItemAck[]>,
+    pollVotesMap?: Map<string, Map<string, Array<{ userId: string; userName: string }>>>,
+    starredSet?: Set<string>
   ): ItemWithSender {
     const id = String(row.id);
     const allRoles = roles || this.getRolesSync();
@@ -507,6 +625,36 @@ export class LocalStore implements DataStore {
     const senderCustomRoleId = row.sender_custom_role_id ? String(row.sender_custom_role_id) : null;
     const senderRoleMeta = resolveUserRoleMeta(senderRole, senderCustomRoleId, allRoles);
     const replyId = row.reply_to_item_id ? String(row.reply_to_item_id) : null;
+
+    let poll: PollData | null = null;
+    if (row.poll_data) {
+      try {
+        const parsed =
+          typeof row.poll_data === "string"
+            ? (JSON.parse(row.poll_data) as {
+                question: string;
+                options: Array<{ id: string; text: string }>;
+              })
+            : (row.poll_data as { question: string; options: Array<{ id: string; text: string }> });
+        if (parsed && Array.isArray(parsed.options)) {
+          const votesForItem = pollVotesMap?.get(id);
+          poll = {
+            question: String(parsed.question),
+            options: parsed.options.map((opt) => {
+              const voters = votesForItem?.get(opt.id) || [];
+              return {
+                id: String(opt.id),
+                text: String(opt.text),
+                voterIds: voters.map((v) => v.userId),
+                voterNames: voters.map((v) => v.userName),
+              };
+            }),
+          };
+        }
+      } catch {
+        poll = null;
+      }
+    }
 
     return {
       id,
@@ -524,6 +672,8 @@ export class LocalStore implements DataStore {
       pinnedBy: row.pinned_by ? String(row.pinned_by) : null,
       replyToItemId: replyId,
       forwardedFromName: row.forwarded_from_name ? String(row.forwarded_from_name) : null,
+      allowAck: Boolean(row.allow_ack),
+      poll,
       createdAt: String(row.created_at),
       senderName: String(row.sender_name || "Staff"),
       senderTitle: String(row.sender_title || "Office Staff"),
@@ -533,6 +683,8 @@ export class LocalStore implements DataStore {
       reactions: reactionsMap?.get(id) || [],
       receipts: receiptsMap?.get(id) || [],
       replyTo: replyId ? replyMap?.get(replyId) || null : null,
+      acks: acksMap?.get(id) || [],
+      starredByMe: starredSet?.has(id) || false,
     };
   }
 
@@ -761,11 +913,21 @@ export class LocalStore implements DataStore {
     return row ? this.mapUser(row) : null;
   }
 
-  async listActiveStaff(): Promise<User[]> {
+  async listActiveStaff(): Promise<Array<User & { lastSeenAt?: string | null }>> {
     const rows = this.db
-      .prepare("select * from users where status = 'active' and revoked_at is null order by name asc")
+      .prepare(
+        `select u.*, max(case when d.revoked_at is null then d.last_seen_at else null end) as last_seen_at
+         from users u
+         left join devices d on d.user_id = u.id
+         where u.status = 'active' and u.revoked_at is null
+         group by u.id
+         order by u.name asc`
+      )
       .all() as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapUser(r));
+    return rows.map((r) => ({
+      ...this.mapUser(r),
+      lastSeenAt: r.last_seen_at ? String(r.last_seen_at) : null,
+    }));
   }
 
   async listAllStaffWithDevices(): Promise<StaffWithDevices[]> {
@@ -1011,12 +1173,20 @@ export class LocalStore implements DataStore {
     });
   }
 
+  async getRoomById(roomId: string): Promise<Room | null> {
+    const row = this.db.prepare("select * from rooms where id = ?").get(roomId) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapRoom(row) : null;
+  }
+
   async createRoom(params: {
     name: string;
     description: string;
     createdBy: string;
     memberIds?: string[];
     autoExpireDays?: number | null;
+    announcementOnly?: boolean;
   }): Promise<Room> {
     const now = new Date().toISOString();
     const id = crypto.randomUUID();
@@ -1029,12 +1199,13 @@ export class LocalStore implements DataStore {
 
     const autoExpireDays =
       params.autoExpireDays && params.autoExpireDays > 0 ? Math.floor(params.autoExpireDays) : null;
+    const announcementOnly = Boolean(params.announcementOnly);
 
     this.db.exec("BEGIN IMMEDIATE");
     try {
       this.db
         .prepare(
-          "insert into rooms (id, name, slug, description, is_default, auto_expire_days, created_by, created_at) values (?, ?, ?, ?, 0, ?, ?, ?)"
+          "insert into rooms (id, name, slug, description, is_default, auto_expire_days, announcement_only, created_by, created_at) values (?, ?, ?, ?, 0, ?, ?, ?, ?)"
         )
         .run(
           id,
@@ -1042,6 +1213,7 @@ export class LocalStore implements DataStore {
           slug,
           params.description.trim(),
           autoExpireDays,
+          announcementOnly ? 1 : 0,
           params.createdBy,
           now
         );
@@ -1064,6 +1236,7 @@ export class LocalStore implements DataStore {
       description: params.description.trim(),
       isDefault: false,
       autoExpireDays,
+      announcementOnly,
       createdBy: params.createdBy,
       createdAt: now,
     };
@@ -1074,6 +1247,12 @@ export class LocalStore implements DataStore {
     this.db
       .prepare("update rooms set auto_expire_days = ? where id = ?")
       .run(days, roomId);
+  }
+
+  async setRoomAnnouncementOnly(roomId: string, announcementOnly: boolean): Promise<void> {
+    this.db
+      .prepare("update rooms set announcement_only = ? where id = ?")
+      .run(announcementOnly ? 1 : 0, roomId);
   }
 
   async setRoomMembers(roomId: string, userIds: string[]): Promise<void> {
@@ -1394,13 +1573,42 @@ export class LocalStore implements DataStore {
     }
   }
 
+  private hydrateItemRowsSync(
+    rows: Array<Record<string, unknown>>,
+    requesterUserId?: string
+  ): ItemWithSender[] {
+    const itemIds = rows.map((r) => String(r.id));
+    const replyIds = rows.map((r) => (r.reply_to_item_id ? String(r.reply_to_item_id) : ""));
+    const reactionsMap = this.getReactionsMapSync(itemIds);
+    const receiptsMap = this.getReceiptsMapSync(itemIds);
+    const replyMap = this.getReplyPreviewsMapSync(replyIds);
+    const acksMap = this.getAcksMapSync(itemIds);
+    const pollVotesMap = this.getPollVotesMapSync(itemIds);
+    const starredSet = this.getStarredSetSync(itemIds, requesterUserId);
+    const roles = this.getRolesSync();
+    return rows.map((r) =>
+      this.mapItemWithSender(
+        r,
+        reactionsMap,
+        receiptsMap,
+        replyMap,
+        roles,
+        acksMap,
+        pollVotesMap,
+        starredSet
+      )
+    );
+  }
+
   async listItems(params: {
     scopeType: ScopeType;
     scopeId: string;
     itemType?: ItemType | "all";
     query?: string;
     before?: string;
+    since?: string;
     limit?: number;
+    requesterUserId?: string;
   }): Promise<ItemWithSender[]> {
     const conditions = ["i.scope_type = ?", "i.scope_id = ?"];
     const args: Array<string | number> = [params.scopeType, params.scopeId];
@@ -1408,6 +1616,11 @@ export class LocalStore implements DataStore {
     if (params.before) {
       conditions.push("i.created_at < ?");
       args.push(params.before);
+    }
+
+    if (params.since) {
+      conditions.push("i.created_at > ?");
+      args.push(params.since);
     }
 
     if (params.itemType && params.itemType !== "all") {
@@ -1423,7 +1636,7 @@ export class LocalStore implements DataStore {
       args.push(q, q, q);
     }
 
-    const limit = Math.min(Math.max(params.limit || 100, 1), 300);
+    const limit = Math.min(Math.max(params.limit || 50, 1), 300);
     args.push(limit);
 
     const rows = this.db
@@ -1438,13 +1651,7 @@ export class LocalStore implements DataStore {
       )
       .all(...args) as Array<Record<string, unknown>>;
 
-    const itemIds = rows.map((r) => String(r.id));
-    const replyIds = rows.map((r) => (r.reply_to_item_id ? String(r.reply_to_item_id) : ""));
-    const reactionsMap = this.getReactionsMapSync(itemIds);
-    const receiptsMap = this.getReceiptsMapSync(itemIds);
-    const replyMap = this.getReplyPreviewsMapSync(replyIds);
-    const roles = this.getRolesSync();
-    return rows.map((r) => this.mapItemWithSender(r, reactionsMap, receiptsMap, replyMap, roles));
+    return this.hydrateItemRowsSync(rows, params.requesterUserId);
   }
 
   async getItemById(itemId: string): Promise<ItemWithSender | null> {
@@ -1458,23 +1665,28 @@ export class LocalStore implements DataStore {
       )
       .get(itemId) as Record<string, unknown> | undefined;
     if (!row) return null;
-    const reactionsMap = this.getReactionsMapSync([itemId]);
-    const receiptsMap = this.getReceiptsMapSync([itemId]);
-    const replyMap = this.getReplyPreviewsMapSync(
-      row.reply_to_item_id ? [String(row.reply_to_item_id)] : []
-    );
-    return this.mapItemWithSender(row, reactionsMap, receiptsMap, replyMap);
+    return this.hydrateItemRowsSync([row])[0] || null;
   }
 
   async createItem(params: CreateItemParams): Promise<ItemWithSender> {
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
+    const pollJson =
+      params.pollQuestion && params.pollOptions && params.pollOptions.length >= 2
+        ? JSON.stringify({
+            question: params.pollQuestion.trim(),
+            options: params.pollOptions.map((opt, idx) => ({
+              id: `opt_${idx + 1}`,
+              text: opt.trim(),
+            })),
+          })
+        : null;
 
     this.db
       .prepare(
         `insert into items
-         (id, scope_type, scope_id, sender_user_id, sender_device_id, item_type, text_content, file_name, file_size, mime_type, storage_key, reply_to_item_id, forwarded_from_name, created_at)
-         values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         (id, scope_type, scope_id, sender_user_id, sender_device_id, item_type, text_content, file_name, file_size, mime_type, storage_key, reply_to_item_id, forwarded_from_name, allow_ack, poll_data, created_at)
+         values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
@@ -1490,6 +1702,8 @@ export class LocalStore implements DataStore {
         params.storageKey || null,
         params.replyToItemId || null,
         params.forwardedFromName || null,
+        params.allowAck ? 1 : 0,
+        pollJson,
         now
       );
 
@@ -1790,6 +2004,186 @@ export class LocalStore implements DataStore {
       details: String(r.details || ""),
       createdAt: String(r.created_at),
     }));
+  }
+
+  async toggleItemAck(itemId: string, userId: string): Promise<ItemAck[] | null> {
+    const row = this.db.prepare("select id from items where id = ?").get(itemId);
+    if (!row) return null;
+    const existing = this.db
+      .prepare("select 1 from item_acks where item_id = ? and user_id = ?")
+      .get(itemId, userId);
+    if (existing) {
+      this.db
+        .prepare("delete from item_acks where item_id = ? and user_id = ?")
+        .run(itemId, userId);
+    } else {
+      this.db
+        .prepare("insert into item_acks (item_id, user_id, acked_at) values (?, ?, ?)")
+        .run(itemId, userId, new Date().toISOString());
+    }
+    return this.getAcksMapSync([itemId]).get(itemId) || [];
+  }
+
+  async votePoll(itemId: string, userId: string, optionId: string): Promise<PollData | null> {
+    const row = this.db.prepare("select poll_data from items where id = ?").get(itemId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row || !row.poll_data) return null;
+    this.db
+      .prepare(
+        `insert into poll_votes (item_id, user_id, option_id, created_at)
+         values (?, ?, ?, ?)
+         on conflict(item_id, user_id) do update set option_id = excluded.option_id`
+      )
+      .run(itemId, userId, optionId, new Date().toISOString());
+    const item = await this.getItemById(itemId);
+    return item?.poll || null;
+  }
+
+  async toggleItemStar(itemId: string, userId: string): Promise<boolean> {
+    const existing = this.db
+      .prepare("select 1 from item_stars where item_id = ? and user_id = ?")
+      .get(itemId, userId);
+    if (existing) {
+      this.db
+        .prepare("delete from item_stars where item_id = ? and user_id = ?")
+        .run(itemId, userId);
+      return false;
+    }
+    this.db
+      .prepare("insert into item_stars (item_id, user_id, created_at) values (?, ?, ?)")
+      .run(itemId, userId, new Date().toISOString());
+    return true;
+  }
+
+  async listStarredItems(userId: string): Promise<ItemWithSender[]> {
+    const rows = this.db
+      .prepare(
+        `select i.*, u.name as sender_name, u.title as sender_title, u.role as sender_role, u.custom_role_id as sender_custom_role_id, d.label as sender_device_label
+         from item_stars s
+         join items i on i.id = s.item_id
+         join users u on u.id = i.sender_user_id
+         left join devices d on d.id = i.sender_device_id
+         where s.user_id = ?
+         order by s.created_at desc
+         limit 100`
+      )
+      .all(userId) as Array<Record<string, unknown>>;
+    return this.hydrateItemRowsSync(rows, userId);
+  }
+
+  async createShareLink(params: {
+    itemId: string;
+    createdBy: string;
+    expiresInHours: number;
+  }): Promise<ShareLinkRecord> {
+    const id = crypto.randomUUID();
+    const token = generateSecureCode(16);
+    const now = new Date();
+    const expiresAt = new Date(
+      now.getTime() + Math.max(1, params.expiresInHours) * 3_600_000
+    ).toISOString();
+    const createdAt = now.toISOString();
+    this.db
+      .prepare(
+        "insert into share_links (id, token, item_id, created_by, expires_at, created_at) values (?, ?, ?, ?, ?, ?)"
+      )
+      .run(id, token, params.itemId, params.createdBy, expiresAt, createdAt);
+    return {
+      id,
+      token,
+      itemId: params.itemId,
+      createdBy: params.createdBy,
+      expiresAt,
+      createdAt,
+    };
+  }
+
+  async getShareLinkByToken(token: string): Promise<{
+    link: ShareLinkRecord;
+    item: ItemWithSender;
+    schoolName: string;
+  } | null> {
+    const row = this.db
+      .prepare("select * from share_links where token = ?")
+      .get(token) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    if (new Date(String(row.expires_at)).getTime() < Date.now()) {
+      return null;
+    }
+    const item = await this.getItemById(String(row.item_id));
+    if (!item) return null;
+    const ws = await this.getWorkspace();
+    return {
+      link: {
+        id: String(row.id),
+        token: String(row.token),
+        itemId: String(row.item_id),
+        createdBy: String(row.created_by),
+        expiresAt: String(row.expires_at),
+        createdAt: String(row.created_at),
+      },
+      item,
+      schoolName: ws?.schoolName || "Ninety7 Connect",
+    };
+  }
+
+  async searchAllScopes(params: {
+    userId: string;
+    role: Role;
+    query: string;
+    limit?: number;
+  }): Promise<ItemWithSender[]> {
+    const clean = params.query.trim().toLowerCase();
+    if (!clean) return [];
+    const needle = `%${clean}%`;
+    const rooms = await this.listRoomsForUser(params.userId, params.role);
+    const staff = await this.listActiveStaff();
+    const roomIds = rooms.map((r) => r.id);
+    const dmIds = staff
+      .filter((s) => s.id !== params.userId)
+      .map((s) => canonicalDmScopeId(params.userId, s.id));
+
+    const scopeClauses: string[] = ["(i.scope_type = 'personal' and i.scope_id = ?)"];
+    const scopeArgs: Array<string | number> = [params.userId];
+    if (roomIds.length > 0) {
+      scopeClauses.push(`(i.scope_type = 'room' and i.scope_id in (${roomIds.map(() => "?").join(",")}))`);
+      scopeArgs.push(...roomIds);
+    }
+    if (dmIds.length > 0) {
+      scopeClauses.push(`(i.scope_type = 'dm' and i.scope_id in (${dmIds.map(() => "?").join(",")}))`);
+      scopeArgs.push(...dmIds);
+    }
+
+    const rows = this.db
+      .prepare(
+        `select i.*, u.name as sender_name, u.title as sender_title, u.role as sender_role, u.custom_role_id as sender_custom_role_id, d.label as sender_device_label
+         from items i
+         join users u on u.id = i.sender_user_id
+         left join devices d on d.id = i.sender_device_id
+         where (${scopeClauses.join(" or ")})
+           and (lower(coalesce(i.text_content, '')) like ? or lower(coalesce(i.file_name, '')) like ? or lower(u.name) like ?)
+         order by i.created_at desc
+         limit ?`
+      )
+      .all(...scopeArgs, needle, needle, needle, params.limit || 40) as Array<Record<string, unknown>>;
+
+    return this.hydrateItemRowsSync(rows, params.userId);
+  }
+
+  async listRoomItemsForExport(roomId: string): Promise<ItemWithSender[]> {
+    const rows = this.db
+      .prepare(
+        `select i.*, u.name as sender_name, u.title as sender_title, u.role as sender_role, u.custom_role_id as sender_custom_role_id, d.label as sender_device_label
+         from items i
+         join users u on u.id = i.sender_user_id
+         left join devices d on d.id = i.sender_device_id
+         where i.scope_type = 'room' and i.scope_id = ?
+         order by i.created_at asc
+         limit 1000`
+      )
+      .all(roomId) as Array<Record<string, unknown>>;
+    return this.hydrateItemRowsSync(rows);
   }
 
   async toggleReaction(params: {

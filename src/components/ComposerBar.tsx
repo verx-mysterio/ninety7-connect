@@ -1,18 +1,23 @@
 "use client";
 
 import {
+  BarChart3,
   Camera,
+  CheckCircle2,
   ClipboardPaste,
   FolderUp,
   Loader2,
   Lock,
+  Megaphone,
   Mic,
   Paperclip,
   Send,
+  Sparkles,
   Square,
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { compressImageIfNeeded } from "@/lib/image-compress";
 import type { BootstrapPayload, ItemWithSender } from "@/lib/types";
 
 interface ComposerBarProps {
@@ -21,6 +26,7 @@ interface ComposerBarProps {
   roleName: string;
   staff: BootstrapPayload["staff"];
   isDmBlocked: boolean;
+  isAnnouncementBlocked: boolean;
   canSendText: boolean;
   canUploadFiles: boolean;
   sending: boolean;
@@ -28,9 +34,11 @@ interface ComposerBarProps {
   replyingTo: ItemWithSender | null;
   showMobileBottomNavPadding: boolean;
   onCancelReply: () => void;
-  onSendText: (text: string, replyToItemId?: string) => Promise<boolean>;
+  onSendText: (text: string, replyToItemId?: string, allowAck?: boolean) => Promise<boolean>;
   onUploadFiles: (files: File[]) => Promise<void>;
   onOpenScanModal: () => void;
+  onOpenPollModal: () => void;
+  onTyping: () => void;
   onError: (msg: string) => void;
 }
 
@@ -40,6 +48,7 @@ export function ComposerBar({
   roleName,
   staff,
   isDmBlocked,
+  isAnnouncementBlocked,
   canSendText,
   canUploadFiles,
   sending,
@@ -50,9 +59,13 @@ export function ComposerBar({
   onSendText,
   onUploadFiles,
   onOpenScanModal,
+  onOpenPollModal,
+  onTyping,
   onError,
 }: ComposerBarProps) {
   const [composerText, setComposerText] = useState("");
+  const [allowAck, setAllowAck] = useState(false);
+  const [compressPhotos, setCompressPhotos] = useState(true);
   const [recordingVoice, setRecordingVoice] = useState(false);
   const [voiceSeconds, setVoiceSeconds] = useState(0);
 
@@ -62,6 +75,7 @@ export function ComposerBar({
   const voiceChunksRef = useRef<Blob[]>([]);
   const voiceTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const voiceCancelRef = useRef(false);
+  const lastTypingSentRef = useRef(0);
 
   useEffect(() => {
     if (folderInputRef.current) {
@@ -101,12 +115,20 @@ export function ComposerBar({
     );
   };
 
+  const prepareAndUpload = async (rawFiles: File[]) => {
+    const processed = await Promise.all(
+      rawFiles.map((f) => compressImageIfNeeded(f, compressPhotos))
+    );
+    await onUploadFiles(processed);
+  };
+
   const handleSubmit = async () => {
     const trimmed = composerText.trim();
     if (!trimmed || sending || !canSendText) return;
-    const ok = await onSendText(trimmed, replyingTo?.id);
+    const ok = await onSendText(trimmed, replyingTo?.id, allowAck);
     if (ok) {
       setComposerText("");
+      setAllowAck(false);
     }
   };
 
@@ -130,7 +152,7 @@ export function ComposerBar({
     }
     if (pastedFiles.length > 0 && canUploadFiles) {
       e.preventDefault();
-      await onUploadFiles(pastedFiles);
+      await prepareAndUpload(pastedFiles);
     }
   };
 
@@ -146,7 +168,7 @@ export function ComposerBar({
             const file = new File([blob], `clipboard-${Date.now()}.${ext}`, {
               type: imgType,
             });
-            await onUploadFiles([file]);
+            await prepareAndUpload([file]);
             return;
           }
         }
@@ -222,7 +244,12 @@ export function ComposerBar({
       }`}
     >
       <div className="mx-auto max-w-4xl">
-        {isDmBlocked || (!canSendText && !canUploadFiles) ? (
+        {isAnnouncementBlocked ? (
+          <div className="flex items-center justify-center gap-2 rounded-2xl bg-amber-50 px-4 py-2.5 text-xs font-medium text-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+            <Megaphone className="h-4 w-4" />
+            Announcement-Only Room: only Admins can post circulars here.
+          </div>
+        ) : isDmBlocked || (!canSendText && !canUploadFiles) ? (
           <div className="flex items-center justify-center gap-2 rounded-2xl bg-white px-4 py-2.5 text-xs text-slate-500 dark:bg-[#111b21] dark:text-[#8696a0]">
             <Lock className="h-4 w-4" />
             {isDmBlocked
@@ -313,7 +340,7 @@ export function ComposerBar({
                         onChange={async (e) => {
                           const list = Array.from(e.target.files || []);
                           e.target.value = "";
-                          await onUploadFiles(list);
+                          await prepareAndUpload(list);
                         }}
                       />
                       <input
@@ -324,7 +351,7 @@ export function ComposerBar({
                         onChange={async (e) => {
                           const list = Array.from(e.target.files || []);
                           e.target.value = "";
-                          await onUploadFiles(list);
+                          await prepareAndUpload(list);
                         }}
                       />
                       <button
@@ -364,16 +391,63 @@ export function ComposerBar({
                   )}
 
                   {canSendText && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={sending}
+                        onClick={handleQuickPasteButton}
+                        className="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 shadow-2xs transition hover:bg-slate-100 disabled:opacity-50 dark:bg-[#2a3942] dark:text-[#d1d7db]"
+                        title="Paste clipboard text or image"
+                        aria-label="Paste from clipboard"
+                      >
+                        <ClipboardPaste className="h-3.5 w-3.5 text-sky-500" />
+                        <span>Paste</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={sending}
+                        onClick={onOpenPollModal}
+                        className="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 shadow-2xs transition hover:bg-slate-100 disabled:opacity-50 dark:bg-[#2a3942] dark:text-[#d1d7db]"
+                        title="Create Quick Staff Poll"
+                        aria-label="Create Poll"
+                      >
+                        <BarChart3 className="h-3.5 w-3.5 text-violet-500" />
+                        <span>Poll</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setAllowAck((v) => !v)}
+                        className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium shadow-2xs transition ${
+                          allowAck
+                            ? "bg-emerald-600 text-white"
+                            : "bg-white text-slate-700 hover:bg-slate-100 dark:bg-[#2a3942] dark:text-[#d1d7db]"
+                        }`}
+                        title="Ask staff to click 'Confirm Read' on this message"
+                        aria-label="Require Read Confirmation"
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        <span>Ack</span>
+                      </button>
+                    </>
+                  )}
+
+                  {canUploadFiles && (
                     <button
                       type="button"
-                      disabled={sending}
-                      onClick={handleQuickPasteButton}
-                      className="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 shadow-2xs transition hover:bg-slate-100 disabled:opacity-50 dark:bg-[#2a3942] dark:text-[#d1d7db]"
-                      title="Paste clipboard text or image"
-                      aria-label="Paste from clipboard"
+                      onClick={() => setCompressPhotos((v) => !v)}
+                      className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold shadow-2xs transition ${
+                        compressPhotos
+                          ? "bg-white text-[#008069] dark:bg-[#2a3942] dark:text-[#00a884]"
+                          : "bg-amber-500 text-white"
+                      }`}
+                      title={
+                        compressPhotos
+                          ? "Fast Compression ON (saves 10x free storage) — click for HD Original"
+                          : "HD Original ON (full photo size)"
+                      }
                     >
-                      <ClipboardPaste className="h-3.5 w-3.5 text-sky-500" />
-                      <span>Paste</span>
+                      <Sparkles className="h-3 w-3" />
+                      <span>{compressPhotos ? "Fast Save" : "HD"}</span>
                     </button>
                   )}
                 </div>
@@ -384,7 +458,14 @@ export function ComposerBar({
                       <textarea
                         rows={1}
                         value={composerText}
-                        onChange={(e) => setComposerText(e.target.value)}
+                        onChange={(e) => {
+                          setComposerText(e.target.value);
+                          const now = Date.now();
+                          if (now - lastTypingSentRef.current > 2500) {
+                            lastTypingSentRef.current = now;
+                            onTyping();
+                          }
+                        }}
                         onPaste={handlePasteEvent}
                         onKeyDown={(e) => {
                           if (e.key === "Enter" && !e.shiftKey) {

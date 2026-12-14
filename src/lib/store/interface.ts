@@ -6,13 +6,16 @@ import type {
   Invite,
   InviteKind,
   Item,
+  ItemAck,
   ItemReactionSummary,
   ItemType,
   ItemWithSender,
+  PollData,
   PushSubscriptionRecord,
   Role,
   Room,
   ScopeType,
+  ShareLinkRecord,
   StaffWithDevices,
   StorageUsage,
   User,
@@ -52,6 +55,9 @@ export interface CreateItemParams {
   storageKey?: string | null;
   replyToItemId?: string | null;
   forwardedFromName?: string | null;
+  allowAck?: boolean;
+  pollQuestion?: string | null;
+  pollOptions?: string[];
 }
 
 export interface DataStore {
@@ -81,7 +87,7 @@ export interface DataStore {
   renameDevice(deviceId: string, userId: string, label: string): Promise<Device | null>;
 
   getUserById(userId: string): Promise<User | null>;
-  listActiveStaff(): Promise<User[]>;
+  listActiveStaff(): Promise<Array<User & { lastSeenAt?: string | null }>>;
   listAllStaffWithDevices(): Promise<StaffWithDevices[]>;
   revokeUser(userId: string): Promise<string[]>;
   setUserRole(
@@ -112,15 +118,18 @@ export interface DataStore {
 
   listRoomsForUser(userId: string, role: Role): Promise<Room[]>;
   listAllRooms(): Promise<Array<Room & { memberIds: string[] }>>;
+  getRoomById(roomId: string): Promise<Room | null>;
   createRoom(params: {
     name: string;
     description: string;
     createdBy: string;
     memberIds?: string[];
     autoExpireDays?: number | null;
+    announcementOnly?: boolean;
   }): Promise<Room>;
   setRoomMembers(roomId: string, userIds: string[]): Promise<void>;
   setRoomAutoExpire(roomId: string, autoExpireDays: number | null): Promise<void>;
+  setRoomAnnouncementOnly(roomId: string, announcementOnly: boolean): Promise<void>;
   deleteRoom(roomId: string): Promise<boolean>;
   canAccessScope(
     userId: string,
@@ -150,7 +159,9 @@ export interface DataStore {
     itemType?: ItemType | "all";
     query?: string;
     before?: string;
+    since?: string;
     limit?: number;
+    requesterUserId?: string;
   }): Promise<ItemWithSender[]>;
   getItemById(itemId: string): Promise<ItemWithSender | null>;
   createItem(params: CreateItemParams): Promise<ItemWithSender>;
@@ -172,6 +183,27 @@ export interface DataStore {
     senderUserId: string;
     senderDeviceId: string;
   }): Promise<ItemWithSender | null>;
+  toggleItemAck(itemId: string, userId: string): Promise<ItemAck[] | null>;
+  votePoll(itemId: string, userId: string, optionId: string): Promise<PollData | null>;
+  toggleItemStar(itemId: string, userId: string): Promise<boolean>;
+  listStarredItems(userId: string): Promise<ItemWithSender[]>;
+  createShareLink(params: {
+    itemId: string;
+    createdBy: string;
+    expiresInHours: number;
+  }): Promise<ShareLinkRecord>;
+  getShareLinkByToken(token: string): Promise<{
+    link: ShareLinkRecord;
+    item: ItemWithSender;
+    schoolName: string;
+  } | null>;
+  searchAllScopes(params: {
+    userId: string;
+    role: Role;
+    query: string;
+    limit?: number;
+  }): Promise<ItemWithSender[]>;
+  listRoomItemsForExport(roomId: string): Promise<ItemWithSender[]>;
 
   markItemsSeen(itemIds: string[], userId: string): Promise<void>;
   markItemDownloaded(itemId: string, userId: string): Promise<void>;

@@ -27,6 +27,34 @@ html.dark .chat-wallpaper {
   background-size: 20px 20px;
 }
 
+.chat-wallpaper.wallpaper-mint {
+  background-color: #e3f4ec;
+}
+html.dark .chat-wallpaper.wallpaper-mint {
+  background-color: #091d17;
+}
+
+.chat-wallpaper.wallpaper-sky {
+  background-color: #e7f1fb;
+}
+html.dark .chat-wallpaper.wallpaper-sky {
+  background-color: #0c1824;
+}
+
+.chat-wallpaper.wallpaper-cream {
+  background-color: #faf3e0;
+}
+html.dark .chat-wallpaper.wallpaper-cream {
+  background-color: #191610;
+}
+
+.chat-wallpaper.wallpaper-midnight {
+  background-color: #e2e8f0;
+}
+html.dark .chat-wallpaper.wallpaper-midnight {
+  background-color: #060b10;
+}
+
 @keyframes shakeX {
   0%, 100% { transform: translateX(0); }
   20% { transform: translateX(-8px); }

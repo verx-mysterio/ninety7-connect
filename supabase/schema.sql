@@ -53,11 +53,13 @@ create table if not exists rooms (
   description text not null default '',
   is_default boolean not null default false,
   auto_expire_days integer,
+  announcement_only boolean not null default false,
   created_by text not null references users(id),
   created_at timestamptz not null default now()
 );
 
 alter table rooms add column if not exists auto_expire_days integer;
+alter table rooms add column if not exists announcement_only boolean not null default false;
 
 create table if not exists room_members (
   room_id text not null references rooms(id) on delete cascade,
@@ -103,6 +105,8 @@ create table if not exists items (
   pinned_by text,
   reply_to_item_id text,
   forwarded_from_name text,
+  allow_ack boolean not null default false,
+  poll_data jsonb,
   created_at timestamptz not null default now()
 );
 
@@ -111,6 +115,8 @@ alter table items add column if not exists pinned_at timestamptz;
 alter table items add column if not exists pinned_by text;
 alter table items add column if not exists reply_to_item_id text;
 alter table items add column if not exists forwarded_from_name text;
+alter table items add column if not exists allow_ack boolean not null default false;
+alter table items add column if not exists poll_data jsonb;
 
 create index if not exists idx_items_scope_created on items(scope_type, scope_id, created_at desc);
 
@@ -163,6 +169,45 @@ create table if not exists audit_logs (
 );
 
 create index if not exists idx_audit_logs_created on audit_logs(created_at desc);
+
+create table if not exists item_acks (
+  item_id text not null references items(id) on delete cascade,
+  user_id text not null references users(id) on delete cascade,
+  acked_at timestamptz not null default now(),
+  primary key (item_id, user_id)
+);
+
+create index if not exists idx_item_acks_item_id on item_acks(item_id);
+
+create table if not exists poll_votes (
+  item_id text not null references items(id) on delete cascade,
+  user_id text not null references users(id) on delete cascade,
+  option_id text not null,
+  created_at timestamptz not null default now(),
+  primary key (item_id, user_id)
+);
+
+create index if not exists idx_poll_votes_item_id on poll_votes(item_id);
+
+create table if not exists item_stars (
+  item_id text not null references items(id) on delete cascade,
+  user_id text not null references users(id) on delete cascade,
+  created_at timestamptz not null default now(),
+  primary key (item_id, user_id)
+);
+
+create index if not exists idx_item_stars_user_id on item_stars(user_id);
+
+create table if not exists share_links (
+  id text primary key,
+  token text not null unique,
+  item_id text not null references items(id) on delete cascade,
+  created_by text not null references users(id) on delete cascade,
+  expires_at timestamptz not null,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_share_links_token on share_links(token);
 
 -- Ensure service_role has full access and keep tables private from public anon access
 grant usage on schema public to service_role;

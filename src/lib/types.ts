@@ -53,6 +53,7 @@ export interface Room {
   description: string;
   isDefault: boolean;
   autoExpireDays: number | null;
+  announcementOnly?: boolean;
   createdBy: string;
   createdAt: string;
 }
@@ -95,6 +96,33 @@ export interface ReplyPreview {
   preview: string;
 }
 
+export interface ItemAck {
+  userId: string;
+  userName: string;
+  ackedAt: string;
+}
+
+export interface PollOptionSummary {
+  id: string;
+  text: string;
+  voterIds: string[];
+  voterNames: string[];
+}
+
+export interface PollData {
+  question: string;
+  options: PollOptionSummary[];
+}
+
+export interface ShareLinkRecord {
+  id: string;
+  token: string;
+  itemId: string;
+  createdBy: string;
+  expiresAt: string;
+  createdAt: string;
+}
+
 export interface Item {
   id: string;
   scopeType: ScopeType;
@@ -111,6 +139,8 @@ export interface Item {
   pinnedBy: string | null;
   replyToItemId: string | null;
   forwardedFromName: string | null;
+  allowAck?: boolean;
+  poll?: PollData | null;
   createdAt: string;
 }
 
@@ -123,6 +153,8 @@ export interface ItemWithSender extends Item {
   reactions: ItemReactionSummary[];
   receipts: ItemReceipt[];
   replyTo: ReplyPreview | null;
+  acks: ItemAck[];
+  starredByMe?: boolean;
 }
 
 export interface StorageUsage {
@@ -170,13 +202,19 @@ export interface BootstrapPayload {
   storageMode: "local" | "supabase";
   storageUsage: StorageUsage | null;
   vapidPublicKey: string | null;
+  supabaseUrl?: string | null;
+  supabaseAnonKey?: string | null;
   unreadCounts: Record<string, number>;
   workspace: Workspace | null;
   user: User | null;
   device: Device | null;
   myDevices: Device[];
   rooms: Room[];
-  staff: Array<Pick<User, "id" | "name" | "title" | "role" | "roleName" | "status">>;
+  staff: Array<
+    Pick<User, "id" | "name" | "title" | "role" | "roleName" | "status"> & {
+      lastSeenAt?: string | null;
+    }
+  >;
 }
 
 export type RealtimeEvent =
@@ -196,6 +234,27 @@ export type RealtimeEvent =
       scopeId: string;
       pinnedAt: string | null;
       pinnedBy: string | null;
+    }
+  | {
+      type: "item:acked";
+      itemId: string;
+      scopeType: ScopeType;
+      scopeId: string;
+      acks: ItemAck[];
+    }
+  | {
+      type: "item:voted";
+      itemId: string;
+      scopeType: ScopeType;
+      scopeId: string;
+      poll: PollData;
+    }
+  | {
+      type: "typing";
+      userId: string;
+      userName: string;
+      scopeType: ScopeType;
+      scopeId: string;
     }
   | { type: "item:deleted"; itemId: string; scopeType: ScopeType; scopeId: string }
   | { type: "device:revoked"; deviceId: string; userId: string }

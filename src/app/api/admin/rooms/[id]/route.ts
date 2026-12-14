@@ -14,6 +14,7 @@ export async function PATCH(
   const body = (await req.json()) as {
     memberIds?: string[];
     autoExpireDays?: number | null;
+    announcementOnly?: boolean;
   };
 
   const store = getStore();
@@ -22,6 +23,9 @@ export async function PATCH(
   }
   if (body.autoExpireDays !== undefined) {
     await store.setRoomAutoExpire(id, body.autoExpireDays);
+  }
+  if (body.announcementOnly !== undefined) {
+    await store.setRoomAnnouncementOnly(id, Boolean(body.announcementOnly));
   }
 
   publishRealtime({ type: "workspace:updated" });

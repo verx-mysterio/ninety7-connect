@@ -488,5 +488,56 @@ describe("Ninety7 Connect LocalStore & Auth Lifecycle", () => {
       limit: 1,
     });
     expect(page2.map((i) => i.id)).toEqual([msg1.id]);
+
+    // Announcement-only room toggle, Ack, Poll, Star, Share Link, Global Search & Export
+    const announceRoom = await store.createRoom({
+      name: "Notice Board",
+      description: "Official circulars",
+      createdBy: setup.user.id,
+      memberIds: [joined.user.id],
+      announcementOnly: true,
+    });
+    expect(announceRoom.announcementOnly).toBe(true);
+    await store.setRoomAnnouncementOnly(announceRoom.id, false);
+    const updatedRoom = await store.getRoomById(announceRoom.id);
+    expect(updatedRoom?.announcementOnly).toBe(false);
+
+    const pollMsg = await store.createItem({
+      scopeType: "room",
+      scopeId: announceRoom.id,
+      senderUserId: setup.user.id,
+      senderDeviceId: setup.device.id,
+      itemType: "text",
+      textContent: "Staff meeting timing?",
+      allowAck: true,
+      pollQuestion: "Staff meeting timing?",
+      pollOptions: ["2:00 PM", "4:00 PM"],
+    });
+    const acks = await store.toggleItemAck(pollMsg.id, joined.user.id);
+    expect(acks?.length).toBe(1);
+    const votedPoll = await store.votePoll(pollMsg.id, joined.user.id, "opt_2");
+    expect(votedPoll?.options[1].voterIds).toContain(joined.user.id);
+
+    expect(await store.toggleItemStar(pollMsg.id, joined.user.id)).toBe(true);
+    const starred = await store.listStarredItems(joined.user.id);
+    expect(starred.some((i) => i.id === pollMsg.id)).toBe(true);
+
+    const share = await store.createShareLink({
+      itemId: pollMsg.id,
+      createdBy: setup.user.id,
+      expiresInHours: 24,
+    });
+    const resolvedShare = await store.getShareLinkByToken(share.token);
+    expect(resolvedShare?.item.id).toBe(pollMsg.id);
+
+    const found = await store.searchAllScopes({
+      userId: joined.user.id,
+      role: "staff",
+      query: "timing",
+    });
+    expect(found.some((i) => i.id === pollMsg.id)).toBe(true);
+
+    const exported = await store.listRoomItemsForExport(announceRoom.id);
+    expect(exported.length).toBe(1);
   });
 });

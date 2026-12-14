@@ -18,6 +18,7 @@ export async function GET(req: Request) {
   const itemType = (searchParams.get("itemType") || "all") as ItemType | "all";
   const query = searchParams.get("q") || "";
   const before = searchParams.get("before") || undefined;
+  const since = searchParams.get("since") || undefined;
   const parsedLimit = Number(searchParams.get("limit") || "50");
   const pageSize = Math.min(Math.max(Number.isFinite(parsedLimit) ? parsedLimit : 50, 1), 250);
 
@@ -44,7 +45,9 @@ export async function GET(req: Request) {
     itemType,
     query,
     before,
+    since,
     limit: pageSize + 1,
+    requesterUserId: auth.session.user.id,
   });
 
   const hasMore = rawItems.length > pageSize;
@@ -90,6 +93,9 @@ export async function POST(req: Request) {
     mimeType?: string;
     storageKey?: string;
     replyToItemId?: string;
+    allowAck?: boolean;
+    pollQuestion?: string;
+    pollOptions?: string[];
   };
 
   const scopeType = body.scopeType || "personal";
@@ -110,12 +116,26 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "Access denied to this channel." }, { status: 403 });
   }
 
+  if (scopeType === "room" && auth.session.user.role !== "admin") {
+    const room = await store.getRoomById(scopeId);
+    if (room?.announcementOnly) {
+      return NextResponse.json(
+        { error: "This room is in Admin Announcement-Only mode." },
+        { status: 403 }
+      );
+    }
+  }
+
   const textContent = body.textContent?.trim() || null;
   const fileName = body.fileName?.trim() || null;
   const storageKey = body.storageKey?.trim() || null;
+  const pollQuestion = body.pollQuestion?.trim() || null;
+  const pollOptions = Array.isArray(body.pollOptions)
+    ? body.pollOptions.map((o) => String(o).trim()).filter(Boolean)
+    : [];
 
-  if (!textContent && !storageKey) {
-    return NextResponse.json({ error: "Provide text or an uploaded file." }, { status: 400 });
+  if (!textContent && !storageKey && !(pollQuestion && pollOptions.length >= 2)) {
+    return NextResponse.json({ error: "Provide text, a poll, or an uploaded file." }, { status: 400 });
   }
 
   if (scopeType === "dm" && !userHasPermission(auth.session, "direct_messages")) {
@@ -141,19 +161,22 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "Invalid storage key for target channel." }, { status: 400 });
   }
 
-  const itemType = classifyItemType(body.mimeType, fileName, Boolean(textContent));
+  const itemType = classifyItemType(body.mimeType, fileName, Boolean(textContent || pollQuestion));
   const item = await store.createItem({
     scopeType,
     scopeId,
     senderUserId: auth.session.user.id,
     senderDeviceId: auth.session.device.id,
     itemType,
-    textContent,
+    textContent: textContent || (pollQuestion ? `📊 ${pollQuestion}` : null),
     fileName,
     fileSize: body.fileSize ?? null,
     mimeType: body.mimeType || null,
     storageKey,
     replyToItemId: body.replyToItemId || null,
+    allowAck: Boolean(body.allowAck),
+    pollQuestion,
+    pollOptions,
   });
 
   await store.markChannelRead(auth.session.user.id, scopeType, scopeId);

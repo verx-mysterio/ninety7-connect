@@ -30,4 +30,27 @@ export function publishRealtime(event: RealtimeEvent): void {
       // Ignore individual broken stream listeners
     }
   }
+
+  // Also broadcast via Supabase Realtime HTTP API when running on serverless Vercel
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim();
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+  if (url && serviceKey && event.type !== "connected") {
+    fetch(`${url.replace(/\/+$/, "")}/realtime/v1/api/broadcast`, {
+      method: "POST",
+      headers: {
+        apikey: serviceKey,
+        Authorization: `Bearer ${serviceKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        messages: [
+          {
+            topic: "n97-workspace-sync",
+            event: "sync",
+            payload: event,
+          },
+        ],
+      }),
+    }).catch(() => {});
+  }
 }

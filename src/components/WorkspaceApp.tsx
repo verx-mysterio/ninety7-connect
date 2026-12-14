@@ -1,5 +1,6 @@
 "use client";
 
+import { createClient } from "@supabase/supabase-js";
 import {
   ArrowLeft,
   Bell,
@@ -26,6 +27,7 @@ import {
   Search,
   Shield,
   Smartphone,
+  Star,
   Sun,
   UploadCloud,
   User as UserIcon,
@@ -40,6 +42,12 @@ import {
 } from "@/lib/chat-cache";
 import { uploadAndCreateItem } from "@/lib/client-upload";
 import { hasAnyAdminPermission, type PermissionKey } from "@/lib/permissions";
+import {
+  type ChatWallpaperId,
+  playNotificationChime,
+  SOUND_PREF_KEY,
+  WALLPAPER_PREF_KEY,
+} from "@/lib/sound";
 import type {
   BootstrapPayload,
   ItemType,
@@ -54,12 +62,16 @@ import { ChannelMediaDrawer } from "./ChannelMediaDrawer";
 import { ChatMessageRow } from "./ChatMessageRow";
 import { ComposerBar } from "./ComposerBar";
 import { ForwardModal } from "./ForwardModal";
+import { GlobalSearchModal } from "./GlobalSearchModal";
 import { InviteView } from "./InviteView";
 import { LinkDeviceModal } from "./LinkDeviceModal";
 import { PinSettingsModal } from "./PinModal";
+import { PollModal } from "./PollModal";
 import { PreviewModal } from "./PreviewModal";
 import { ProfileView } from "./ProfileView";
 import { ScanToPdfModal } from "./ScanToPdfModal";
+import { ShareLinkModal } from "./ShareLinkModal";
+import { StarredDrawer } from "./StarredDrawer";
 
 interface WorkspaceAppProps {
   bootstrap: BootstrapPayload;
@@ -122,6 +134,11 @@ function formatDateSeparator(iso: string): string {
   if (key === todayKey) return "Today";
   if (key === yesterday) return "Yesterday";
   return date.toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
+}
+
+function isUserOnline(lastSeenAt?: string | null): boolean {
+  if (!lastSeenAt) return false;
+  return Date.now() - new Date(lastSeenAt).getTime() < 3 * 60_000;
 }
 
 export function WorkspaceApp({
@@ -192,12 +209,21 @@ export function WorkspaceApp({
   const [scanModalOpen, setScanModalOpen] = useState(false);
   const [mediaDrawerOpen, setMediaDrawerOpen] = useState(false);
   const [appsModalOpen, setAppsModalOpen] = useState(false);
+  const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
+  const [starredDrawerOpen, setStarredDrawerOpen] = useState(false);
+  const [pollModalOpen, setPollModalOpen] = useState(false);
+  const [shareItem, setShareItem] = useState<ItemWithSender | null>(null);
   const [forwardingItem, setForwardingItem] = useState<ItemWithSender | null>(null);
   const [replyingTo, setReplyingTo] = useState<ItemWithSender | null>(null);
   const [pinnedBannerOpen, setPinnedBannerOpen] = useState(true);
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [zipping, setZipping] = useState(false);
+  const [soundEnabled, setSoundEnabled] = useState(true);
+  const [wallpaper, setWallpaper] = useState<ChatWallpaperId>("default");
+  const [typingLabel, setTypingLabel] = useState<string | null>(null);
+  const typingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingScrollItemIdRef = useRef<string | null>(null);
   const [unreadMap, setUnreadMap] = useState<Record<string, number>>(
     bootstrap.unreadCounts || {}
   );
@@ -210,6 +236,27 @@ export function WorkspaceApp({
   channelRef.current = channel;
   const alertsRef = useRef(alertsEnabled);
   alertsRef.current = alertsEnabled;
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+
+  useEffect(() => {
+    setSoundEnabled(localStorage.getItem(SOUND_PREF_KEY) !== "0");
+    const wp = localStorage.getItem(WALLPAPER_PREF_KEY) as ChatWallpaperId | null;
+    if (wp && ["default", "mint", "sky", "cream", "midnight"].includes(wp)) {
+      setWallpaper(wp);
+    }
+  }, []);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setGlobalSearchOpen(true);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   useEffect(() => {
     if (bootstrap.unreadCounts) {
@@ -440,6 +487,124 @@ export function WorkspaceApp({
     }
   }, [fetchItems, onRefreshBootstrap, refreshing, searchQuery, showToast, typeFilter]);
 
+  const handleRealtimeEvent = useCallback(
+    (event: RealtimeEvent) => {
+      if (event.type === "connected") {
+        setSseConnected(true);
+        return;
+      }
+      if (event.type === "device:revoked" && event.deviceId === device.id) {
+        onRevoked();
+        return;
+      }
+      if (event.type === "user:revoked" && event.userId === user.id) {
+        onRevoked();
+        return;
+      }
+      if (event.type === "typing") {
+        const cur = channelRef.current;
+        if (
+          event.userId !== user.id &&
+          event.scopeType === cur.scopeType &&
+          event.scopeId === cur.scopeId
+        ) {
+          setTypingLabel(`${event.userName} is typing...`);
+          if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
+          typingTimerRef.current = setTimeout(() => setTypingLabel(null), 3200);
+        }
+        return;
+      }
+      if (event.type === "item:created") {
+        const cur = channelRef.current;
+        if (
+          event.item.scopeType === cur.scopeType &&
+          event.item.scopeId === cur.scopeId
+        ) {
+          setItems((prev) =>
+            prev.some((i) => i.id === event.item.id) ? prev : [event.item, ...prev]
+          );
+          if (event.item.senderUserId === user.id) {
+            setTypingLabel(null);
+          }
+        } else if (event.item.senderUserId !== user.id) {
+          const k = `${event.item.scopeType}:${event.item.scopeId}`;
+          setUnreadMap((prev) => ({ ...prev, [k]: (prev[k] || 0) + 1 }));
+        }
+        if (event.item.senderDeviceId !== device.id) {
+          playNotificationChime();
+        }
+        if (
+          alertsRef.current &&
+          event.item.senderDeviceId !== device.id &&
+          typeof Notification !== "undefined" &&
+          Notification.permission === "granted"
+        ) {
+          const body = event.item.fileName
+            ? `Shared ${event.item.fileName}`
+            : event.item.textContent?.slice(0, 100) || "New shared item";
+          new Notification(`${event.item.senderName} · Ninety7 Connect`, {
+            body,
+            icon: "/icon-192.png",
+          });
+        }
+        return;
+      }
+      if (event.type === "item:pinned") {
+        const cur = channelRef.current;
+        if (event.scopeType === cur.scopeType && event.scopeId === cur.scopeId) {
+          setItems((prev) =>
+            prev.map((i) =>
+              i.id === event.itemId
+                ? { ...i, pinnedAt: event.pinnedAt, pinnedBy: event.pinnedBy }
+                : i
+            )
+          );
+        }
+        return;
+      }
+      if (event.type === "item:reacted") {
+        const cur = channelRef.current;
+        if (event.scopeType === cur.scopeType && event.scopeId === cur.scopeId) {
+          setItems((prev) =>
+            prev.map((i) =>
+              i.id === event.itemId ? { ...i, reactions: event.reactions } : i
+            )
+          );
+        }
+        return;
+      }
+      if (event.type === "item:acked") {
+        const cur = channelRef.current;
+        if (event.scopeType === cur.scopeType && event.scopeId === cur.scopeId) {
+          setItems((prev) =>
+            prev.map((i) => (i.id === event.itemId ? { ...i, acks: event.acks } : i))
+          );
+        }
+        return;
+      }
+      if (event.type === "item:voted") {
+        const cur = channelRef.current;
+        if (event.scopeType === cur.scopeType && event.scopeId === cur.scopeId) {
+          setItems((prev) =>
+            prev.map((i) => (i.id === event.itemId ? { ...i, poll: event.poll } : i))
+          );
+        }
+        return;
+      }
+      if (event.type === "item:deleted") {
+        const cur = channelRef.current;
+        if (event.scopeType === cur.scopeType && event.scopeId === cur.scopeId) {
+          setItems((prev) => prev.filter((i) => i.id !== event.itemId));
+        }
+        return;
+      }
+      if (event.type === "workspace:updated") {
+        onRefreshBootstrap().catch(() => {});
+      }
+    },
+    [device.id, onRefreshBootstrap, onRevoked, user.id]
+  );
+
   useEffect(() => {
     const source = new EventSource("/api/stream");
     source.onopen = () => setSseConnected(true);
@@ -448,79 +613,13 @@ export function WorkspaceApp({
     source.onmessage = (ev) => {
       try {
         const event = JSON.parse(ev.data) as RealtimeEvent;
-        if (event.type === "connected") {
-          setSseConnected(true);
-          return;
-        }
-        if (event.type === "device:revoked" && event.deviceId === device.id) {
+        if (
+          (event.type === "device:revoked" && event.deviceId === device.id) ||
+          (event.type === "user:revoked" && event.userId === user.id)
+        ) {
           source.close();
-          onRevoked();
-          return;
         }
-        if (event.type === "user:revoked" && event.userId === user.id) {
-          source.close();
-          onRevoked();
-          return;
-        }
-        if (event.type === "item:created") {
-          const cur = channelRef.current;
-          if (
-            event.item.scopeType === cur.scopeType &&
-            event.item.scopeId === cur.scopeId
-          ) {
-            setItems((prev) =>
-              prev.some((i) => i.id === event.item.id) ? prev : [event.item, ...prev]
-            );
-          } else if (event.item.senderUserId !== user.id) {
-            const k = `${event.item.scopeType}:${event.item.scopeId}`;
-            setUnreadMap((prev) => ({ ...prev, [k]: (prev[k] || 0) + 1 }));
-          }
-          if (
-            alertsRef.current &&
-            event.item.senderDeviceId !== device.id &&
-            typeof Notification !== "undefined" &&
-            Notification.permission === "granted"
-          ) {
-            const body = event.item.fileName
-              ? `Shared ${event.item.fileName}`
-              : event.item.textContent?.slice(0, 100) || "New shared item";
-            new Notification(`${event.item.senderName} · Ninety7 Connect`, {
-              body,
-              icon: "/icon-192.png",
-            });
-          }
-          return;
-        }
-        if (event.type === "item:pinned") {
-          const cur = channelRef.current;
-          if (event.scopeType === cur.scopeType && event.scopeId === cur.scopeId) {
-            setItems((prev) =>
-              prev.map((i) =>
-                i.id === event.itemId
-                  ? { ...i, pinnedAt: event.pinnedAt, pinnedBy: event.pinnedBy }
-                  : i
-              )
-            );
-          }
-          return;
-        }
-        if (event.type === "item:reacted") {
-          const cur = channelRef.current;
-          if (event.scopeType === cur.scopeType && event.scopeId === cur.scopeId) {
-            setItems((prev) =>
-              prev.map((i) =>
-                i.id === event.itemId ? { ...i, reactions: event.reactions } : i
-              )
-            );
-          }
-          return;
-        }
-        if (event.type === "item:deleted") {
-          const cur = channelRef.current;
-          if (event.scopeType === cur.scopeType && event.scopeId === cur.scopeId) {
-            setItems((prev) => prev.filter((i) => i.id !== event.itemId));
-          }
-        }
+        handleRealtimeEvent(event);
       } catch {
         // Ignore malformed event
       }
@@ -530,7 +629,110 @@ export function WorkspaceApp({
       source.close();
       setSseConnected(false);
     };
-  }, [device.id, user.id, onRevoked]);
+  }, [device.id, user.id, handleRealtimeEvent]);
+
+  // Cross-instance Supabase Realtime Broadcast subscription (zero-refresh live sync on Vercel)
+  useEffect(() => {
+    if (!bootstrap.supabaseUrl || !bootstrap.supabaseAnonKey) return;
+    try {
+      const sb = createClient(bootstrap.supabaseUrl, bootstrap.supabaseAnonKey, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
+      const ch = sb
+        .channel("n97-workspace-sync")
+        .on("broadcast", { event: "sync" }, ({ payload }) => {
+          if (payload) {
+            handleRealtimeEvent(payload as RealtimeEvent);
+          }
+        })
+        .subscribe((status) => {
+          if (status === "SUBSCRIBED") setSseConnected(true);
+        });
+      return () => {
+        sb.removeChannel(ch).catch(() => {});
+      };
+    } catch {
+      return;
+    }
+  }, [bootstrap.supabaseUrl, bootstrap.supabaseAnonKey, handleRealtimeEvent]);
+
+  // Silent zero-flicker delta sync when returning to tab or while viewing chat
+  useEffect(() => {
+    const syncDelta = async () => {
+      if (
+        typeof document === "undefined" ||
+        document.visibilityState !== "visible" ||
+        (navTab !== "my_devices" && navTab !== "rooms") ||
+        refreshing ||
+        loadingItems ||
+        typeFilter !== "all" ||
+        searchQuery.trim() !== ""
+      ) {
+        return;
+      }
+      const cur = channelRef.current;
+      const latest = itemsRef.current[0]?.createdAt;
+      if (!latest) return;
+      try {
+        const params = new URLSearchParams({
+          scopeType: cur.scopeType,
+          scopeId: cur.scopeId,
+          since: latest,
+          limit: "30",
+        });
+        const res = await fetch(`/api/items?${params.toString()}`, { cache: "no-store" });
+        if (!res.ok) return;
+        const data = (await res.json()) as { items?: ItemWithSender[] };
+        const incoming = data.items || [];
+        if (incoming.length === 0) return;
+        if (
+          channelRef.current.scopeType !== cur.scopeType ||
+          channelRef.current.scopeId !== cur.scopeId
+        ) {
+          return;
+        }
+        setItems((prev) => {
+          const existing = new Set(prev.map((p) => p.id));
+          const brandNew = incoming.filter((i) => !existing.has(i.id));
+          if (brandNew.length === 0) return prev;
+          if (brandNew.some((i) => i.senderDeviceId !== device.id)) {
+            playNotificationChime();
+          }
+          const merged = [...brandNew, ...prev];
+          writeCachedChannel(cur.scopeType, cur.scopeId, merged, hasMoreItems).catch(() => {});
+          return merged;
+        });
+      } catch {
+        // Silent background check
+      }
+    };
+
+    const onFocusOrVis = () => {
+      if (document.visibilityState === "visible") {
+        syncDelta();
+      }
+    };
+
+    window.addEventListener("focus", onFocusOrVis);
+    document.addEventListener("visibilitychange", onFocusOrVis);
+    const timer = setInterval(syncDelta, 5500);
+
+    return () => {
+      window.removeEventListener("focus", onFocusOrVis);
+      document.removeEventListener("visibilitychange", onFocusOrVis);
+      clearInterval(timer);
+    };
+  }, [device.id, hasMoreItems, loadingItems, navTab, refreshing, searchQuery, typeFilter]);
+
+  useEffect(() => {
+    const targetId = pendingScrollItemIdRef.current;
+    if (!targetId || loadingItems) return;
+    const el = document.getElementById(`item-${targetId}`);
+    if (el) {
+      pendingScrollItemIdRef.current = null;
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [items, loadingItems]);
 
   const orderedItems = useMemo(() => [...items].reverse(), [items]);
 
@@ -684,7 +886,7 @@ export function WorkspaceApp({
   };
 
   const handleSendText = useCallback(
-    async (trimmed: string, replyToItemId?: string): Promise<boolean> => {
+    async (trimmed: string, replyToItemId?: string, allowAck?: boolean): Promise<boolean> => {
       if (!trimmed || sending || !canSendText) return false;
       setSending(true);
       setErrorBanner(null);
@@ -697,6 +899,7 @@ export function WorkspaceApp({
             scopeId: channel.scopeId,
             textContent: trimmed,
             replyToItemId,
+            allowAck: Boolean(allowAck),
           }),
         });
         if (res.status === 401) {
@@ -814,6 +1017,95 @@ export function WorkspaceApp({
       }
     },
     [showToast]
+  );
+
+  const handleToggleAck = useCallback(async (itemId: string) => {
+    const res = await fetch(`/api/items/${itemId}/ack`, { method: "POST" });
+    if (res.ok) {
+      const data = (await res.json()) as { acks: ItemWithSender["acks"] };
+      setItems((prev) => prev.map((i) => (i.id === itemId ? { ...i, acks: data.acks } : i)));
+    }
+  }, []);
+
+  const handleVotePoll = useCallback(async (itemId: string, optionId: string) => {
+    const res = await fetch(`/api/items/${itemId}/vote`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ optionId }),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { poll: ItemWithSender["poll"] };
+      setItems((prev) => prev.map((i) => (i.id === itemId ? { ...i, poll: data.poll } : i)));
+    }
+  }, []);
+
+  const handleToggleStar = useCallback(
+    async (itemId: string) => {
+      const res = await fetch(`/api/items/${itemId}/star`, { method: "POST" });
+      if (res.ok) {
+        const data = (await res.json()) as { starred: boolean };
+        setItems((prev) =>
+          prev.map((i) => (i.id === itemId ? { ...i, starredByMe: data.starred } : i))
+        );
+        showToast(data.starred ? "Saved to Starred Vault" : "Removed from Starred Vault");
+      }
+    },
+    [showToast]
+  );
+
+  const handleCreatePoll = async (question: string, options: string[]) => {
+    const res = await fetch("/api/items", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        scopeType: channel.scopeType,
+        scopeId: channel.scopeId,
+        pollQuestion: question,
+        pollOptions: options,
+      }),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { item: ItemWithSender };
+      setItems((prev) => (prev.some((i) => i.id === data.item.id) ? prev : [data.item, ...prev]));
+      scrollToBottom(true);
+      showToast("Poll posted");
+    } else {
+      const err = await res.json().catch(() => ({}));
+      setErrorBanner(err.error || "Failed to post poll");
+    }
+  };
+
+  const handleTyping = useCallback(() => {
+    fetch("/api/typing", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        scopeType: channelRef.current.scopeType,
+        scopeId: channelRef.current.scopeId,
+      }),
+    }).catch(() => {});
+  }, []);
+
+  const handleJumpToItem = useCallback(
+    (scopeType: ScopeType, scopeId: string, title: string, subtitle: string, itemId: string) => {
+      pendingScrollItemIdRef.current = itemId;
+      if (scopeType === "personal") {
+        setChannel({
+          scopeType: "personal",
+          scopeId: user.id,
+          title: "My Devices",
+          subtitle: `Synced across your ${bootstrap.myDevices.length} linked device(s)`,
+        });
+        setNavTab("my_devices");
+      } else {
+        const next: ActiveChannel = { scopeType, scopeId, title, subtitle };
+        lastRoomChannelRef.current = next;
+        setChannel(next);
+        setNavTab("rooms");
+        setMobileChatOpen(true);
+      }
+    },
+    [bootstrap.myDevices.length, user.id]
   );
 
   const handleDownloadZip = async () => {
@@ -939,6 +1231,11 @@ export function WorkspaceApp({
   ];
 
   const isDmBlocked = channel.scopeType === "dm" && !canDirectMsg;
+  const activeRoom =
+    channel.scopeType === "room"
+      ? bootstrap.rooms.find((r) => r.id === channel.scopeId) || null
+      : null;
+  const isAnnouncementBlocked = Boolean(activeRoom?.announcementOnly && user.role !== "admin");
   const storage = bootstrap.storageUsage;
   const remPct = storage?.remainingPercent ?? 100;
   const storageBarColor =
@@ -1034,7 +1331,13 @@ export function WorkspaceApp({
                 {channel.title}
               </h1>
               <p className="truncate text-xs text-slate-500 dark:text-[#8696a0]">
-                {channel.subtitle} · Tap for Media &amp; Docs
+                {typingLabel ? (
+                  <span className="font-semibold text-[#00a884]">{typingLabel}</span>
+                ) : (
+                  <>
+                    {channel.subtitle} · Tap for Media &amp; Docs
+                  </>
+                )}
               </p>
             </button>
           </div>
@@ -1270,7 +1573,9 @@ export function WorkspaceApp({
         onMouseMove={handleMouseMove}
         onMouseUp={handleMouseUp}
         onMouseLeave={handleMouseUp}
-        className="chat-wallpaper relative flex-1 overflow-y-auto px-3 py-4 sm:px-6"
+        className={`chat-wallpaper ${
+          wallpaper !== "default" ? `wallpaper-${wallpaper}` : ""
+        } relative flex-1 overflow-y-auto px-3 py-4 sm:px-6`}
       >
         {(pullDistance > 0 || refreshing) && (
           <div
@@ -1374,6 +1679,10 @@ export function WorkspaceApp({
                     onForward={setForwardingItem}
                     onTogglePin={handleTogglePin}
                     onToggleReaction={handleToggleReaction}
+                    onToggleAck={handleToggleAck}
+                    onVotePoll={handleVotePoll}
+                    onToggleStar={handleToggleStar}
+                    onOpenShareLink={setShareItem}
                     onDelete={handleDeleteItem}
                     onPreview={setPreviewItem}
                     onCopied={handleCopiedToast}
@@ -1393,6 +1702,7 @@ export function WorkspaceApp({
         roleName={user.roleName}
         staff={bootstrap.staff}
         isDmBlocked={isDmBlocked}
+        isAnnouncementBlocked={isAnnouncementBlocked}
         canSendText={canSendText}
         canUploadFiles={canUploadFiles}
         sending={sending}
@@ -1403,6 +1713,8 @@ export function WorkspaceApp({
         onSendText={handleSendText}
         onUploadFiles={handleUploadFiles}
         onOpenScanModal={() => setScanModalOpen(true)}
+        onOpenPollModal={() => setPollModalOpen(true)}
+        onTyping={handleTyping}
         onError={setErrorBanner}
       />
     </section>
@@ -1486,6 +1798,24 @@ export function WorkspaceApp({
         <div className="flex w-full flex-col items-center gap-2 px-2">
           <button
             type="button"
+            onClick={() => setGlobalSearchOpen(true)}
+            className="flex h-10 w-10 items-center justify-center rounded-xl text-slate-400 hover:bg-white/5 hover:text-[#00a884]"
+            title="Search all rooms & chats (Ctrl+K)"
+            aria-label="Global Search"
+          >
+            <Search className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setStarredDrawerOpen(true)}
+            className="flex h-10 w-10 items-center justify-center rounded-xl text-slate-400 hover:bg-white/5 hover:text-amber-400"
+            title="Starred Vault"
+            aria-label="Open Starred Vault"
+          >
+            <Star className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
             onClick={() => setAppsModalOpen(true)}
             className="flex h-10 w-10 items-center justify-center rounded-xl text-slate-400 hover:bg-white/5 hover:text-[#00a884]"
             title="Get Windows & Mobile Apps"
@@ -1533,17 +1863,37 @@ export function WorkspaceApp({
                   {workspace.schoolName}
                 </p>
               </div>
-              {showAdminConsole && (
+              <div className="flex items-center gap-1">
                 <button
                   type="button"
-                  onClick={() => setAdminModalOpen(true)}
-                  className="rounded-full p-2 text-indigo-600 hover:bg-indigo-50 dark:text-sky-400 dark:hover:bg-white/10"
-                  title="Manage Rooms, Staff & Roles"
-                  aria-label="Manage Rooms and Roles"
+                  onClick={() => setGlobalSearchOpen(true)}
+                  className="rounded-full p-2 text-slate-600 hover:bg-black/5 dark:text-[#aebac1] dark:hover:bg-white/10"
+                  title="Search across all rooms & files (Ctrl+K)"
+                  aria-label="Search everywhere"
                 >
-                  <Shield className="h-4 w-4" />
+                  <Search className="h-4 w-4" />
                 </button>
-              )}
+                <button
+                  type="button"
+                  onClick={() => setStarredDrawerOpen(true)}
+                  className="rounded-full p-2 text-amber-500 hover:bg-black/5 dark:hover:bg-white/10"
+                  title="Starred Vault"
+                  aria-label="Starred Vault"
+                >
+                  <Star className="h-4 w-4" />
+                </button>
+                {showAdminConsole && (
+                  <button
+                    type="button"
+                    onClick={() => setAdminModalOpen(true)}
+                    className="rounded-full p-2 text-indigo-600 hover:bg-indigo-50 dark:text-sky-400 dark:hover:bg-white/10"
+                    title="Manage Rooms, Staff & Roles"
+                    aria-label="Manage Rooms and Roles"
+                  >
+                    <Shield className="h-4 w-4" />
+                  </button>
+                )}
+              </div>
             </div>
 
             {storage && (
@@ -1666,11 +2016,17 @@ export function WorkspaceApp({
                         }`}
                       >
                         <div
-                          className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-sm font-bold text-white ${avatarColorFor(
+                          className={`relative flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-sm font-bold text-white ${avatarColorFor(
                             member.id
                           )}`}
                         >
                           {member.name.slice(0, 2).toUpperCase()}
+                          {isUserOnline(member.lastSeenAt) && (
+                            <span
+                              className="absolute right-0 bottom-0 h-3 w-3 rounded-full border-2 border-white bg-emerald-500 dark:border-[#111b21]"
+                              title="Online recently"
+                            />
+                          )}
                         </div>
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center justify-between gap-2">
@@ -1732,10 +2088,23 @@ export function WorkspaceApp({
           bootstrap={bootstrap}
           darkMode={darkMode}
           alertsEnabled={alertsEnabled}
+          soundEnabled={soundEnabled}
+          wallpaper={wallpaper}
           canInstallPwa={Boolean(installPrompt)}
           showAdminConsole={showAdminConsole}
           onToggleDarkMode={toggleDarkMode}
           onToggleAlerts={toggleAlerts}
+          onToggleSound={() => {
+            const next = !soundEnabled;
+            setSoundEnabled(next);
+            localStorage.setItem(SOUND_PREF_KEY, next ? "1" : "0");
+            if (next) playNotificationChime();
+          }}
+          onChangeWallpaper={(wp) => {
+            setWallpaper(wp);
+            localStorage.setItem(WALLPAPER_PREF_KEY, wp);
+            showToast("Wallpaper updated");
+          }}
           onInstallPwa={handleInstallPwa}
           onOpenAppsModal={() => setAppsModalOpen(true)}
           onOpenPinModal={() => setPinModalOpen(true)}
@@ -1787,6 +2156,31 @@ export function WorkspaceApp({
       )}
 
       <PreviewModal item={previewItem} onClose={() => setPreviewItem(null)} />
+      <GlobalSearchModal
+        open={globalSearchOpen}
+        bootstrap={bootstrap}
+        onClose={() => setGlobalSearchOpen(false)}
+        onJumpToItem={handleJumpToItem}
+      />
+      <StarredDrawer
+        open={starredDrawerOpen}
+        bootstrap={bootstrap}
+        onClose={() => setStarredDrawerOpen(false)}
+        onJumpToItem={handleJumpToItem}
+        onUnstarredItem={(id) =>
+          setItems((prev) => prev.map((i) => (i.id === id ? { ...i, starredByMe: false } : i)))
+        }
+      />
+      <ShareLinkModal
+        item={shareItem}
+        onClose={() => setShareItem(null)}
+        onNotify={showToast}
+      />
+      <PollModal
+        open={pollModalOpen}
+        onClose={() => setPollModalOpen(false)}
+        onCreatePoll={handleCreatePoll}
+      />
       <ChannelMediaDrawer
         open={mediaDrawerOpen}
         scopeType={channel.scopeType}
