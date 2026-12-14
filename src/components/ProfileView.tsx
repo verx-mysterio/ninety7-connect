@@ -31,6 +31,7 @@ interface ProfileViewProps {
   onToggleDarkMode: () => void;
   onToggleAlerts: () => void;
   onInstallPwa: () => void;
+  onOpenAppsModal: () => void;
   onOpenPinModal: () => void;
   onLockNow: () => void;
   onOpenAdminConsole: () => void;
@@ -47,6 +48,7 @@ export function ProfileView({
   onToggleDarkMode,
   onToggleAlerts,
   onInstallPwa,
+  onOpenAppsModal,
   onOpenPinModal,
   onLockNow,
   onOpenAdminConsole,
@@ -341,9 +343,21 @@ export function ProfileView({
                   className="flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
                 >
                   <Smartphone className="h-4 w-4" />
-                  Install App on This Device
+                  1-Click Install App Now
                 </button>
               )}
+
+              <button
+                type="button"
+                onClick={onOpenAppsModal}
+                className="flex w-full items-center justify-between rounded-xl border border-indigo-200 bg-indigo-50/70 px-3.5 py-2 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 dark:border-indigo-800/60 dark:bg-indigo-950/40 dark:text-indigo-300"
+              >
+                <span className="flex items-center gap-2">
+                  <Monitor className="h-4 w-4" />
+                  Get Windows & Mobile Apps
+                </span>
+                <span className="text-[10px]">Setup & Share Sheet</span>
+              </button>
             </div>
           </div>
         </div>

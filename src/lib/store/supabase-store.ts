@@ -53,12 +53,23 @@ export class SupabaseStore implements DataStore {
   readonly mode = "supabase" as const;
   private client: SupabaseClient;
   private bucket: string;
+  private rolesCache: { value: CustomRole[]; expiresAt: number } | null = null;
+  private workspaceCache: { value: Workspace | null; expiresAt: number } | null = null;
+  private storageCache: { value: StorageUsage; expiresAt: number } | null = null;
 
   constructor(url: string, serviceRoleKey: string, bucket = "ninety7-files") {
     this.client = createClient(url, serviceRoleKey, {
       auth: { persistSession: false, autoRefreshToken: false },
     });
     this.bucket = bucket;
+  }
+
+  private invalidateRolesCache() {
+    this.rolesCache = null;
+  }
+
+  private invalidateStorageCache() {
+    this.storageCache = null;
   }
 
   private mapCustomRole(row: Record<string, unknown>): CustomRole {
@@ -76,6 +87,9 @@ export class SupabaseStore implements DataStore {
   }
 
   private async getRolesSafe(): Promise<CustomRole[]> {
+    if (this.rolesCache && this.rolesCache.expiresAt > Date.now()) {
+      return this.rolesCache.value;
+    }
     const builtins = getBuiltinRoles();
     try {
       const { data, error } = await this.client
@@ -90,6 +104,7 @@ export class SupabaseStore implements DataStore {
       for (const b of builtins) {
         if (!existingIds.has(b.id)) merged.unshift(b);
       }
+      this.rolesCache = { value: merged, expiresAt: Date.now() + 30_000 };
       return merged;
     } catch {
       return builtins;
@@ -165,18 +180,26 @@ export class SupabaseStore implements DataStore {
   }
 
   async getWorkspace(): Promise<Workspace | null> {
+    if (this.workspaceCache && this.workspaceCache.expiresAt > Date.now()) {
+      return this.workspaceCache.value;
+    }
     const { data, error } = await this.client
       .from("workspaces")
       .select("id, school_name, created_at")
       .eq("id", "default")
       .maybeSingle();
     if (error) throw error;
-    if (!data) return null;
-    return {
-      id: String(data.id),
-      schoolName: String(data.school_name),
-      createdAt: String(data.created_at),
-    };
+    const val = data
+      ? {
+          id: String(data.id),
+          schoolName: String(data.school_name),
+          createdAt: String(data.created_at),
+        }
+      : null;
+    if (val) {
+      this.workspaceCache = { value: val, expiresAt: Date.now() + 30_000 };
+    }
+    return val;
   }
 
   async setupWorkspace(params: {
@@ -533,6 +556,9 @@ export class SupabaseStore implements DataStore {
   }
 
   async getStorageUsage(): Promise<StorageUsage> {
+    if (this.storageCache && this.storageCache.expiresAt > Date.now()) {
+      return this.storageCache.value;
+    }
     let usedBytes = 0;
     try {
       const { data, error } = await this.client
@@ -551,12 +577,14 @@ export class SupabaseStore implements DataStore {
     const quotaBytes = Math.max(1, quotaMb * 1024 * 1024);
     const remainingBytes = Math.max(0, quotaBytes - usedBytes);
     const remainingPercent = Number(((remainingBytes / quotaBytes) * 100).toFixed(1));
-    return {
+    const usage = {
       usedBytes,
       quotaBytes,
       remainingBytes,
       remainingPercent,
     };
+    this.storageCache = { value: usage, expiresAt: Date.now() + 15_000 };
+    return usage;
   }
 
   async listRoles(): Promise<CustomRole[]> {
@@ -587,6 +615,7 @@ export class SupabaseStore implements DataStore {
     baseRole: Role;
     permissions: PermissionKey[];
   }): Promise<CustomRole> {
+    this.invalidateRolesCache();
     const id = `role_${crypto.randomUUID().slice(0, 8)}`;
     const now = new Date().toISOString();
     const cleanPerms =
@@ -1260,6 +1289,7 @@ export class SupabaseStore implements DataStore {
     scopeId: string;
     itemType?: ItemType | "all";
     query?: string;
+    before?: string;
     limit?: number;
   }): Promise<ItemWithSender[]> {
     const buildSelect = (withCustomRole: boolean) =>
@@ -1274,8 +1304,11 @@ export class SupabaseStore implements DataStore {
         .eq("scope_type", params.scopeType)
         .eq("scope_id", params.scopeId)
         .order("created_at", { ascending: false })
-        .limit(Math.min(Math.max(params.limit || 100, 1), 300));
+        .limit(Math.min(Math.max(params.limit || 50, 1), 300));
 
+      if (params.before) {
+        q = q.lt("created_at", params.before);
+      }
       if (params.itemType && params.itemType !== "all") {
         q = q.eq("item_type", params.itemType);
       }
@@ -1384,6 +1417,7 @@ export class SupabaseStore implements DataStore {
       error = retry.error;
     }
     if (error) throw error;
+    this.invalidateStorageCache();
     const created = await this.getItemById(id);
     if (!created) throw new Error("Failed to read created item");
     return created;
@@ -1394,6 +1428,7 @@ export class SupabaseStore implements DataStore {
     if (!existing) return null;
     const { error } = await this.client.from("items").delete().eq("id", itemId);
     if (error) throw error;
+    this.invalidateStorageCache();
     return existing;
   }
 
@@ -1486,49 +1521,46 @@ export class SupabaseStore implements DataStore {
   async getUnreadCounts(userId: string, role: Role): Promise<Record<string, number>> {
     const counts: Record<string, number> = {};
     try {
-      const { data: reads } = await this.client
-        .from("channel_reads")
-        .select("scope_type, scope_id, last_read_at")
-        .eq("user_id", userId);
+      const [{ data: reads }, rooms, staff] = await Promise.all([
+        this.client
+          .from("channel_reads")
+          .select("scope_type, scope_id, last_read_at")
+          .eq("user_id", userId),
+        this.listRoomsForUser(userId, role),
+        this.listActiveStaff(),
+      ]);
+
       const readMap = new Map<string, string>();
       for (const r of reads || []) {
         readMap.set(`${r.scope_type}:${r.scope_id}`, String(r.last_read_at));
       }
 
-      const [rooms, staff] = await Promise.all([
-        this.listRoomsForUser(userId, role),
-        this.listActiveStaff(),
-      ]);
+      const roomIds = rooms.map((r) => r.id);
+      const dmIds = staff
+        .filter((m) => m.id !== userId)
+        .map((m) => canonicalDmScopeId(userId, m.id));
 
-      await Promise.all([
-        ...rooms.map(async (room) => {
-          const key = `room:${room.id}`;
-          const since = readMap.get(key) || "1970-01-01T00:00:00.000Z";
-          const { count } = await this.client
-            .from("items")
-            .select("id", { count: "exact", head: true })
-            .eq("scope_type", "room")
-            .eq("scope_id", room.id)
-            .gt("created_at", since)
-            .neq("sender_user_id", userId);
-          if (count && count > 0) counts[key] = count;
-        }),
-        ...staff
-          .filter((m) => m.id !== userId)
-          .map(async (m) => {
-            const dmId = canonicalDmScopeId(userId, m.id);
-            const key = `dm:${dmId}`;
-            const since = readMap.get(key) || "1970-01-01T00:00:00.000Z";
-            const { count } = await this.client
-              .from("items")
-              .select("id", { count: "exact", head: true })
-              .eq("scope_type", "dm")
-              .eq("scope_id", dmId)
-              .gt("created_at", since)
-              .neq("sender_user_id", userId);
-            if (count && count > 0) counts[key] = count;
-          }),
-      ]);
+      const targetScopeIds = [...roomIds, ...dmIds];
+      if (targetScopeIds.length === 0) return counts;
+
+      // Single batched query of recent items from other staff across accessible scopes
+      const recentWindow = new Date(Date.now() - 30 * 86_400_000).toISOString();
+      const { data: recentItems } = await this.client
+        .from("items")
+        .select("scope_type, scope_id, created_at")
+        .in("scope_id", targetScopeIds)
+        .neq("sender_user_id", userId)
+        .gt("created_at", recentWindow)
+        .order("created_at", { ascending: false })
+        .limit(1000);
+
+      for (const row of recentItems || []) {
+        const key = `${row.scope_type}:${row.scope_id}`;
+        const since = readMap.get(key) || "1970-01-01T00:00:00.000Z";
+        if (String(row.created_at) > since) {
+          counts[key] = (counts[key] || 0) + 1;
+        }
+      }
     } catch {
       // Ignore if not migrated yet
     }

@@ -1,0 +1,433 @@
+"use client";
+
+import {
+  Camera,
+  ClipboardPaste,
+  FolderUp,
+  Loader2,
+  Lock,
+  Mic,
+  Paperclip,
+  Send,
+  Square,
+  X,
+} from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { BootstrapPayload, ItemWithSender } from "@/lib/types";
+
+interface ComposerBarProps {
+  channelTitle: string;
+  userId: string;
+  roleName: string;
+  staff: BootstrapPayload["staff"];
+  isDmBlocked: boolean;
+  canSendText: boolean;
+  canUploadFiles: boolean;
+  sending: boolean;
+  uploadStatus: string | null;
+  replyingTo: ItemWithSender | null;
+  showMobileBottomNavPadding: boolean;
+  onCancelReply: () => void;
+  onSendText: (text: string, replyToItemId?: string) => Promise<boolean>;
+  onUploadFiles: (files: File[]) => Promise<void>;
+  onOpenScanModal: () => void;
+  onError: (msg: string) => void;
+}
+
+export function ComposerBar({
+  channelTitle,
+  userId,
+  roleName,
+  staff,
+  isDmBlocked,
+  canSendText,
+  canUploadFiles,
+  sending,
+  uploadStatus,
+  replyingTo,
+  showMobileBottomNavPadding,
+  onCancelReply,
+  onSendText,
+  onUploadFiles,
+  onOpenScanModal,
+  onError,
+}: ComposerBarProps) {
+  const [composerText, setComposerText] = useState("");
+  const [recordingVoice, setRecordingVoice] = useState(false);
+  const [voiceSeconds, setVoiceSeconds] = useState(0);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const voiceChunksRef = useRef<Blob[]>([]);
+  const voiceTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const voiceCancelRef = useRef(false);
+
+  useEffect(() => {
+    if (folderInputRef.current) {
+      folderInputRef.current.setAttribute("webkitdirectory", "");
+      folderInputRef.current.setAttribute("directory", "");
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (voiceTimerRef.current) clearInterval(voiceTimerRef.current);
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+        voiceCancelRef.current = true;
+        mediaRecorderRef.current.stop();
+      }
+    };
+  }, []);
+
+  const mentionMatch = composerText.match(/(?:^|\s)@([A-Za-z0-9_.\- ]*)$/);
+  const mentionSuggestions = useMemo(() => {
+    if (!mentionMatch) return [];
+    const query = mentionMatch[1].trim().toLowerCase();
+    const pool = [
+      { id: "all", label: "all", subtitle: "Notify everyone here" },
+      ...staff
+        .filter((s) => s.status === "active" && s.id !== userId)
+        .map((s) => ({ id: s.id, label: s.name, subtitle: s.roleName })),
+    ];
+    return pool
+      .filter((entry) => entry.label.toLowerCase().includes(query))
+      .slice(0, 6);
+  }, [mentionMatch, staff, userId]);
+
+  const insertMention = (label: string) => {
+    setComposerText((prev) =>
+      prev.replace(/(^|\s)@([A-Za-z0-9_.\- ]*)$/, `$1@${label} `)
+    );
+  };
+
+  const handleSubmit = async () => {
+    const trimmed = composerText.trim();
+    if (!trimmed || sending || !canSendText) return;
+    const ok = await onSendText(trimmed, replyingTo?.id);
+    if (ok) {
+      setComposerText("");
+    }
+  };
+
+  const handlePasteEvent = async (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const clipboardItems = Array.from(e.clipboardData?.items || []);
+    const pastedFiles: File[] = [];
+    for (const item of clipboardItems) {
+      if (item.kind === "file") {
+        const f = item.getAsFile();
+        if (f) {
+          const ext = f.type.split("/")[1] || "png";
+          const named =
+            f.name && f.name !== "image.png"
+              ? f
+              : new File([f], `clipboard-${Date.now()}.${ext}`, {
+                  type: f.type || "image/png",
+                });
+          pastedFiles.push(named);
+        }
+      }
+    }
+    if (pastedFiles.length > 0 && canUploadFiles) {
+      e.preventDefault();
+      await onUploadFiles(pastedFiles);
+    }
+  };
+
+  const handleQuickPasteButton = async () => {
+    try {
+      if (navigator.clipboard?.read && canUploadFiles) {
+        const clipItems = await navigator.clipboard.read();
+        for (const ci of clipItems) {
+          const imgType = ci.types.find((t) => t.startsWith("image/"));
+          if (imgType) {
+            const blob = await ci.getType(imgType);
+            const ext = imgType.split("/")[1] || "png";
+            const file = new File([blob], `clipboard-${Date.now()}.${ext}`, {
+              type: imgType,
+            });
+            await onUploadFiles([file]);
+            return;
+          }
+        }
+      }
+      const text = await navigator.clipboard.readText();
+      if (text) {
+        setComposerText((prev) => (prev ? `${prev}\n${text}` : text));
+      }
+    } catch {
+      onError("Clipboard access blocked by browser — press Ctrl+V inside the text box.");
+    }
+  };
+
+  const startVoiceRecording = async () => {
+    if (recordingVoice || !canUploadFiles) return;
+    if (
+      typeof navigator === "undefined" ||
+      !navigator.mediaDevices?.getUserMedia ||
+      typeof MediaRecorder === "undefined"
+    ) {
+      onError("Voice recording is not supported in this browser.");
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const recorder = new MediaRecorder(stream);
+      voiceChunksRef.current = [];
+      voiceCancelRef.current = false;
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) voiceChunksRef.current.push(ev.data);
+      };
+      recorder.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop());
+        if (voiceTimerRef.current) {
+          clearInterval(voiceTimerRef.current);
+          voiceTimerRef.current = null;
+        }
+        setRecordingVoice(false);
+        const canceled = voiceCancelRef.current;
+        setVoiceSeconds(0);
+        if (canceled || voiceChunksRef.current.length === 0) return;
+        const mimeType = recorder.mimeType || "audio/webm";
+        const ext = mimeType.includes("mp4") ? "m4a" : mimeType.includes("ogg") ? "ogg" : "webm";
+        const blob = new Blob(voiceChunksRef.current, { type: mimeType });
+        const file = new File([blob], `voice-note-${Date.now()}.${ext}`, { type: mimeType });
+        await onUploadFiles([file]);
+      };
+
+      mediaRecorderRef.current = recorder;
+      recorder.start();
+      setRecordingVoice(true);
+      setVoiceSeconds(0);
+      voiceTimerRef.current = setInterval(() => {
+        setVoiceSeconds((s) => s + 1);
+      }, 1000);
+    } catch {
+      onError("Microphone permission denied.");
+    }
+  };
+
+  const stopVoiceRecording = (cancel = false) => {
+    voiceCancelRef.current = cancel;
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+      mediaRecorderRef.current.stop();
+    }
+  };
+
+  return (
+    <footer
+      className={`border-t border-slate-200 bg-[#f0f2f5] px-3 py-2.5 dark:border-slate-800 dark:bg-[#202c33] sm:px-5 ${
+        showMobileBottomNavPadding ? "pb-20 md:pb-2.5" : ""
+      }`}
+    >
+      <div className="mx-auto max-w-4xl">
+        {isDmBlocked || (!canSendText && !canUploadFiles) ? (
+          <div className="flex items-center justify-center gap-2 rounded-2xl bg-white px-4 py-2.5 text-xs text-slate-500 dark:bg-[#111b21] dark:text-[#8696a0]">
+            <Lock className="h-4 w-4" />
+            {isDmBlocked
+              ? "Direct messaging is disabled for your current role."
+              : `Read-only mode (${roleName}): you can view and download items here.`}
+          </div>
+        ) : (
+          <>
+            {uploadStatus && (
+              <div className="mb-2 flex items-center gap-2 rounded-xl bg-white px-3 py-1.5 text-xs font-medium text-[#008069] shadow-2xs dark:bg-[#111b21] dark:text-[#00a884]">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                {uploadStatus}
+              </div>
+            )}
+
+            {replyingTo && (
+              <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border-l-4 border-[#00a884] bg-white px-3 py-2 text-xs shadow-2xs dark:bg-[#111b21]">
+                <div className="min-w-0 flex-1">
+                  <div className="font-bold text-[#008069] dark:text-[#00a884]">
+                    Replying to {replyingTo.senderName}
+                  </div>
+                  <div className="truncate text-slate-600 dark:text-slate-300">
+                    {replyingTo.fileName || replyingTo.textContent || "Message"}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={onCancelReply}
+                  className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  aria-label="Cancel reply"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            )}
+
+            {mentionSuggestions.length > 0 && canSendText && (
+              <div className="mb-2 flex flex-wrap gap-1.5 rounded-xl border border-slate-200 bg-white p-2 shadow-sm dark:border-slate-700 dark:bg-[#111b21]">
+                {mentionSuggestions.map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => insertMention(m.label)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#f0f2f5] px-2.5 py-1 text-xs font-semibold text-slate-800 hover:bg-[#00a884] hover:text-white dark:bg-[#202c33] dark:text-slate-100"
+                  >
+                    <span>@{m.label}</span>
+                    <span className="text-[10px] opacity-65">{m.subtitle}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {recordingVoice ? (
+              <div className="flex items-center justify-between gap-3 rounded-2xl bg-white px-4 py-2.5 shadow-2xs dark:bg-[#2a3942]">
+                <div className="flex items-center gap-2 text-xs font-semibold text-rose-600 dark:text-rose-400">
+                  <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-rose-500" />
+                  Recording Voice Note ·{" "}
+                  {`${Math.floor(voiceSeconds / 60)}:${String(voiceSeconds % 60).padStart(2, "0")}`}
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => stopVoiceRecording(true)}
+                    className="rounded-xl border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 dark:border-slate-600 dark:text-slate-200"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => stopVoiceRecording(false)}
+                    className="inline-flex items-center gap-1 rounded-xl bg-[#00a884] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#008f6f]"
+                  >
+                    <Square className="h-3 w-3 fill-current" />
+                    Send Voice
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {canUploadFiles && (
+                    <>
+                      <input
+                        ref={fileInputRef}
+                        type="file"
+                        multiple
+                        className="hidden"
+                        onChange={async (e) => {
+                          const list = Array.from(e.target.files || []);
+                          e.target.value = "";
+                          await onUploadFiles(list);
+                        }}
+                      />
+                      <input
+                        ref={folderInputRef}
+                        type="file"
+                        multiple
+                        className="hidden"
+                        onChange={async (e) => {
+                          const list = Array.from(e.target.files || []);
+                          e.target.value = "";
+                          await onUploadFiles(list);
+                        }}
+                      />
+                      <button
+                        type="button"
+                        disabled={sending}
+                        onClick={() => fileInputRef.current?.click()}
+                        className="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 shadow-2xs transition hover:bg-slate-100 disabled:opacity-50 dark:bg-[#2a3942] dark:text-[#d1d7db]"
+                        title="Attach Photos, Videos, PDFs, or Files"
+                        aria-label="Attach files"
+                      >
+                        <Paperclip className="h-3.5 w-3.5 text-[#00a884]" />
+                        <span>Files</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={sending}
+                        onClick={onOpenScanModal}
+                        className="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 shadow-2xs transition hover:bg-slate-100 disabled:opacity-50 dark:bg-[#2a3942] dark:text-[#d1d7db]"
+                        title="Scan pages to PDF"
+                        aria-label="Scan to PDF"
+                      >
+                        <Camera className="h-3.5 w-3.5 text-indigo-500 dark:text-indigo-400" />
+                        <span>Scan PDF</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={sending}
+                        onClick={() => folderInputRef.current?.click()}
+                        className="hidden items-center gap-1 rounded-full bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 shadow-2xs transition hover:bg-slate-100 disabled:opacity-50 dark:bg-[#2a3942] dark:text-[#d1d7db] sm:inline-flex"
+                        title="Upload an entire Folder"
+                        aria-label="Upload folder"
+                      >
+                        <FolderUp className="h-3.5 w-3.5 text-amber-500" />
+                        <span>Folder</span>
+                      </button>
+                    </>
+                  )}
+
+                  {canSendText && (
+                    <button
+                      type="button"
+                      disabled={sending}
+                      onClick={handleQuickPasteButton}
+                      className="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 shadow-2xs transition hover:bg-slate-100 disabled:opacity-50 dark:bg-[#2a3942] dark:text-[#d1d7db]"
+                      title="Paste clipboard text or image"
+                      aria-label="Paste from clipboard"
+                    >
+                      <ClipboardPaste className="h-3.5 w-3.5 text-sky-500" />
+                      <span>Paste</span>
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex items-end gap-2">
+                  {canSendText && (
+                    <div className="min-w-0 flex-1 rounded-2xl bg-white px-4 py-2 shadow-2xs dark:bg-[#2a3942]">
+                      <textarea
+                        rows={1}
+                        value={composerText}
+                        onChange={(e) => setComposerText(e.target.value)}
+                        onPaste={handlePasteEvent}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && !e.shiftKey) {
+                            e.preventDefault();
+                            handleSubmit();
+                          }
+                        }}
+                        placeholder={`Message ${channelTitle} (type @ to mention, Ctrl+V screenshot)...`}
+                        className="max-h-28 w-full resize-none bg-transparent text-sm text-slate-900 outline-none placeholder:text-slate-400 dark:text-white"
+                      />
+                    </div>
+                  )}
+
+                  {canUploadFiles && (
+                    <button
+                      type="button"
+                      disabled={sending}
+                      onClick={startVoiceRecording}
+                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white text-slate-600 shadow-2xs transition hover:bg-slate-100 disabled:opacity-50 dark:bg-[#2a3942] dark:text-[#aebac1]"
+                      title="Record Voice Note"
+                      aria-label="Record voice note"
+                    >
+                      <Mic className="h-4.5 w-4.5" />
+                    </button>
+                  )}
+
+                  {canSendText && (
+                    <button
+                      type="button"
+                      disabled={sending || !composerText.trim()}
+                      onClick={handleSubmit}
+                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#00a884] text-white shadow-sm transition hover:bg-[#008f6f] disabled:opacity-40"
+                      aria-label="Send message"
+                    >
+                      <Send className="h-4 w-4" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    </footer>
+  );
+}

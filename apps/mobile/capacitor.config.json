@@ -1,0 +1,13 @@
+{
+  "appId": "com.ninety7.connect",
+  "appName": "Ninety7 Connect",
+  "webDir": "www",
+  "server": {
+    "url": "https://ninety7-connect-wbhm.vercel.app",
+    "cleartext": false,
+    "allowNavigation": ["*.vercel.app", "*.supabase.co"]
+  },
+  "android": {
+    "allowMixedContent": false
+  }
+}

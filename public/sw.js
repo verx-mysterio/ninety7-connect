@@ -1,16 +1,25 @@
-const CACHE_NAME = "ninety7-connect-v2";
+const CACHE_NAME = "ninety7-connect-v3";
 const SHARE_DB_NAME = "ninety7-share-inbox";
 const SHARE_STORE = "pending";
 
 self.addEventListener("install", (event) => {
   self.skipWaiting();
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(["/icon.svg", "/manifest.webmanifest"]).catch(() => {}))
+    caches.open(CACHE_NAME).then((cache) =>
+      cache.addAll(["/icon.svg", "/icon-192.png", "/icon-512.png", "/manifest.webmanifest"]).catch(() => {})
+    )
   );
 });
 
 self.addEventListener("activate", (event) => {
-  event.waitUntil(self.clients.claim());
+  event.waitUntil(
+    Promise.all([
+      self.clients.claim(),
+      caches.keys().then((keys) =>
+        Promise.all(keys.filter((k) => k !== CACHE_NAME && k.startsWith("ninety7-connect-")).map((k) => caches.delete(k)))
+      ),
+    ])
+  );
 });
 
 function openShareDb() {
@@ -76,6 +85,29 @@ self.addEventListener("fetch", (event) => {
       })()
     );
     return;
+  }
+
+  // Fast cache-first for versioned Next static assets & icons (never cache /api/*)
+  if (
+    event.request.method === "GET" &&
+    url.origin === self.location.origin &&
+    (url.pathname.startsWith("/_next/static/") ||
+      url.pathname.startsWith("/icon") ||
+      url.pathname === "/manifest.webmanifest")
+  ) {
+    event.respondWith(
+      caches.match(event.request).then(
+        (cached) =>
+          cached ||
+          fetch(event.request).then((networkRes) => {
+            if (networkRes && networkRes.ok) {
+              const copy = networkRes.clone();
+              caches.open(CACHE_NAME).then((c) => c.put(event.request, copy));
+            }
+            return networkRes;
+          })
+      )
+    );
   }
 });
 

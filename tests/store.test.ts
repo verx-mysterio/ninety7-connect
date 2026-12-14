@@ -454,5 +454,39 @@ describe("Ninety7 Connect LocalStore & Auth Lifecycle", () => {
     });
     const logs = await store.listAuditLogs(10);
     expect(logs.some((l) => l.action === "test:action" && l.details === "Verified audit")).toBe(true);
+
+    // Cursor pagination (`before`) returns strictly older messages in descending order
+    const msg1 = await store.createItem({
+      scopeType: "personal",
+      scopeId: setup.user.id,
+      senderUserId: setup.user.id,
+      senderDeviceId: setup.device.id,
+      itemType: "text",
+      textContent: "Older #1",
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    const msg2 = await store.createItem({
+      scopeType: "personal",
+      scopeId: setup.user.id,
+      senderUserId: setup.user.id,
+      senderDeviceId: setup.device.id,
+      itemType: "text",
+      textContent: "Newer #2",
+    });
+
+    const page1 = await store.listItems({
+      scopeType: "personal",
+      scopeId: setup.user.id,
+      limit: 1,
+    });
+    expect(page1.map((i) => i.id)).toEqual([msg2.id]);
+
+    const page2 = await store.listItems({
+      scopeType: "personal",
+      scopeId: setup.user.id,
+      before: page1[0].createdAt,
+      limit: 1,
+    });
+    expect(page2.map((i) => i.id)).toEqual([msg1.id]);
   });
 });

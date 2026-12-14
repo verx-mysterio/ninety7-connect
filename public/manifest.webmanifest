@@ -1,13 +1,31 @@
 {
+  "id": "/",
   "name": "Ninety7 Connect",
   "short_name": "Ninety7",
-  "description": "Cross-network school sharing ecosystem for text, photos, videos, PDFs, and files.",
+  "description": "Cross-network school sharing ecosystem for text, photos, videos, PDFs, voice notes, and files.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
-  "background_color": "#09090b",
-  "theme_color": "#4f46e5",
+  "display_override": ["window-controls-overlay", "standalone"],
+  "background_color": "#0b141a",
+  "theme_color": "#008069",
   "orientation": "any",
+  "shortcuts": [
+    {
+      "name": "My Devices",
+      "short_name": "My Device",
+      "description": "Transfer files & copied text across your devices",
+      "url": "/?tab=my_devices",
+      "icons": [{ "src": "/icon-192.png", "sizes": "192x192" }]
+    },
+    {
+      "name": "Office Rooms & Chats",
+      "short_name": "Rooms",
+      "description": "Open school rooms and personal staff chats",
+      "url": "/?tab=rooms",
+      "icons": [{ "src": "/icon-192.png", "sizes": "192x192" }]
+    }
+  ],
   "icons": [
     {
       "src": "/icon-192.png",

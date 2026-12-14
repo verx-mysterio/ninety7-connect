@@ -187,13 +187,24 @@ class Ninety7TrayApp:
             ),
             pystray.MenuItem("Copy Latest Received Text", self.copy_latest_text),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Open Ninety7 Connect Web", self.open_web),
+            pystray.MenuItem("Open Desktop App Window", self.open_web, default=True),
             pystray.MenuItem("Unpair & Reset Config", self.reset_pairing),
             pystray.MenuItem("Quit", self.quit_app),
         )
 
     def open_web(self) -> None:
-        webbrowser.open(self.cfg["serverUrl"])
+        url = self.cfg["serverUrl"]
+        if sys.platform.startswith("win"):
+            candidates = [
+                Path(os.environ.get("ProgramFiles(x86)", "")) / "Microsoft/Edge/Application/msedge.exe",
+                Path(os.environ.get("ProgramFiles", "")) / "Microsoft/Edge/Application/msedge.exe",
+                Path(os.environ.get("ProgramFiles", "")) / "Google/Chrome/Application/chrome.exe",
+            ]
+            for exe in candidates:
+                if exe.exists():
+                    subprocess.Popen([str(exe), f"--app={url}"])
+                    return
+        webbrowser.open(url)
 
     def send_clipboard(self, scope_type: str, scope_id: str, label: str) -> None:
         text = read_clipboard_text()

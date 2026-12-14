@@ -1,4 +1,4 @@
-import { NextResponse } from "next/server";
+import { NextResponse, after } from "next/server";
 import { requireSession, userHasPermission } from "@/lib/auth/guards";
 import { sendPushForItem } from "@/lib/push";
 import { publishRealtime } from "@/lib/realtime/bus";
@@ -17,43 +17,64 @@ export async function GET(req: Request) {
   const scopeId = searchParams.get("scopeId") || auth.session.user.id;
   const itemType = (searchParams.get("itemType") || "all") as ItemType | "all";
   const query = searchParams.get("q") || "";
-  const limit = Number(searchParams.get("limit") || "120");
+  const before = searchParams.get("before") || undefined;
+  const parsedLimit = Number(searchParams.get("limit") || "50");
+  const pageSize = Math.min(Math.max(Number.isFinite(parsedLimit) ? parsedLimit : 50, 1), 250);
 
   if (!["personal", "room", "dm"].includes(scopeType)) {
     return NextResponse.json({ error: "Invalid scopeType." }, { status: 400 });
   }
 
   const store = getStore();
-  const allowed = await store.canAccessScope(
-    auth.session.user.id,
-    auth.session.user.role,
-    scopeType,
-    scopeId
-  );
-  if (!allowed) {
-    return NextResponse.json({ error: "Access denied to this channel." }, { status: 403 });
+  if (auth.session.user.role !== "admin") {
+    const allowed = await store.canAccessScope(
+      auth.session.user.id,
+      auth.session.user.role,
+      scopeType,
+      scopeId
+    );
+    if (!allowed) {
+      return NextResponse.json({ error: "Access denied to this channel." }, { status: 403 });
+    }
   }
 
-  const items = await store.listItems({
+  const rawItems = await store.listItems({
     scopeType,
     scopeId,
     itemType,
     query,
-    limit: Number.isFinite(limit) ? limit : 120,
+    before,
+    limit: pageSize + 1,
   });
 
-  // Mark channel read & seen receipts for other users' items
-  const otherItemIds = items
-    .filter((i) => i.senderUserId !== auth.session.user.id)
-    .map((i) => i.id);
-  await Promise.all([
-    store.markChannelRead(auth.session.user.id, scopeType, scopeId),
-    otherItemIds.length > 0
-      ? store.markItemsSeen(otherItemIds, auth.session.user.id)
-      : Promise.resolve(),
-  ]);
+  const hasMore = rawItems.length > pageSize;
+  const items = hasMore ? rawItems.slice(0, pageSize) : rawItems;
 
-  return NextResponse.json({ items });
+  // Run read/seen receipts asynchronously after sending the fast JSON response
+  const unseenItemIds = items
+    .filter(
+      (i) =>
+        i.senderUserId !== auth.session.user.id &&
+        !i.receipts?.some((r) => r.userId === auth.session.user.id)
+    )
+    .map((i) => i.id);
+
+  after(async () => {
+    try {
+      await Promise.all([
+        !before
+          ? store.markChannelRead(auth.session.user.id, scopeType, scopeId)
+          : Promise.resolve(),
+        unseenItemIds.length > 0
+          ? store.markItemsSeen(unseenItemIds, auth.session.user.id)
+          : Promise.resolve(),
+      ]);
+    } catch {
+      // Non-critical receipt tracking must never affect read latency
+    }
+  });
+
+  return NextResponse.json({ items, hasMore });
 }
 
 export async function POST(req: Request) {

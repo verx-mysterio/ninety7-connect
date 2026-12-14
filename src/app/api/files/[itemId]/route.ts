@@ -20,14 +20,16 @@ export async function GET(
     return NextResponse.json({ error: "File not found." }, { status: 404 });
   }
 
-  const allowed = await store.canAccessScope(
-    auth.session.user.id,
-    auth.session.user.role,
-    item.scopeType,
-    item.scopeId
-  );
-  if (!allowed) {
-    return NextResponse.json({ error: "Access denied." }, { status: 403 });
+  if (auth.session.user.role !== "admin") {
+    const allowed = await store.canAccessScope(
+      auth.session.user.id,
+      auth.session.user.role,
+      item.scopeType,
+      item.scopeId
+    );
+    if (!allowed) {
+      return NextResponse.json({ error: "Access denied." }, { status: 403 });
+    }
   }
 
   const { searchParams } = new URL(req.url);
@@ -38,7 +40,12 @@ export async function GET(
 
   const target = await store.getFileReadTarget(item.storageKey, item.fileName || "file");
   if (target.mode === "signed_url") {
-    return NextResponse.redirect(target.url);
+    return NextResponse.redirect(target.url, {
+      status: 302,
+      headers: forceDownload
+        ? { "Cache-Control": "no-store" }
+        : { "Cache-Control": "private, max-age=1800" },
+    });
   }
 
   let stat: fs.Stats;

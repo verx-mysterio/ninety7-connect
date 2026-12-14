@@ -149,6 +149,7 @@ export interface DataStore {
     scopeId: string;
     itemType?: ItemType | "all";
     query?: string;
+    before?: string;
     limit?: number;
   }): Promise<ItemWithSender[]>;
   getItemById(itemId: string): Promise<ItemWithSender | null>;

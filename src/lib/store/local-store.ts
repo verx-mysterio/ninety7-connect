@@ -1399,10 +1399,16 @@ export class LocalStore implements DataStore {
     scopeId: string;
     itemType?: ItemType | "all";
     query?: string;
+    before?: string;
     limit?: number;
   }): Promise<ItemWithSender[]> {
     const conditions = ["i.scope_type = ?", "i.scope_id = ?"];
     const args: Array<string | number> = [params.scopeType, params.scopeId];
+
+    if (params.before) {
+      conditions.push("i.created_at < ?");
+      args.push(params.before);
+    }
 
     if (params.itemType && params.itemType !== "all") {
       conditions.push("i.item_type = ?");

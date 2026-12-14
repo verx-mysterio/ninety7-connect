@@ -91,42 +91,41 @@ html.dark .gold-admin-bubble {
   inset: 0;
   width: 55%;
   pointer-events: none;
+  will-change: transform;
   background: linear-gradient(
     105deg,
     transparent 0%,
-    rgba(255, 255, 255, 0.55) 50%,
+    rgba(255, 255, 255, 0.45) 50%,
     transparent 100%
   );
-  animation: goldSweep 4.2s ease-in-out infinite;
+  animation: goldSweep 6s ease-in-out infinite;
 }
 
-/* Super Fire Flame Animation */
+/* Super Fire Flame Animation (GPU-composited transform only — zero box-shadow/filter repaints) */
 @keyframes fireFlicker {
   0%, 100% {
     transform: translateY(0) scale(1);
-    filter: drop-shadow(0 0 6px rgba(249, 115, 22, 0.7));
   }
   50% {
-    transform: translateY(-1.5px) scale(1.12);
-    filter: drop-shadow(0 0 12px rgba(239, 68, 68, 0.95));
-  }
-}
-
-@keyframes fireGlowBorder {
-  0%, 100% {
-    box-shadow: 0 0 0 1px rgba(249, 115, 22, 0.45), 0 4px 16px rgba(249, 115, 22, 0.22);
-  }
-  50% {
-    box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.75), 0 6px 22px rgba(249, 115, 22, 0.42);
+    transform: translateY(-1.5px) scale(1.1);
   }
 }
 
 .super-fire-bubble {
-  animation: fireGlowBorder 1.8s ease-in-out infinite;
+  box-shadow: 0 0 0 1.5px rgba(249, 115, 22, 0.65), 0 4px 14px rgba(249, 115, 22, 0.24);
 }
 
 .fire-flame-icon {
-  animation: fireFlicker 0.9s ease-in-out infinite;
+  will-change: transform;
+  animation: fireFlicker 1.1s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .aurora-name,
+  .gold-admin-bubble::after,
+  .fire-flame-icon {
+    animation: none;
+  }
 }
 
 ::-webkit-scrollbar {

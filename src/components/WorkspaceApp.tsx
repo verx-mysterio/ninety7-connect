@@ -4,52 +4,40 @@ import {
   ArrowLeft,
   Bell,
   BellOff,
-  Camera,
   Check,
   CheckSquare,
   ChevronDown,
   ChevronUp,
-  ClipboardPaste,
-  Copy,
   Crown,
-  Download,
-  ExternalLink,
-  Eye,
-  File as FileIcon,
   FileArchive,
-  FileText,
-  Film,
-  Flame,
-  FolderUp,
-  Forward,
+  FolderOpen,
   HardDrive,
   Hash,
-  Image as ImageIcon,
+  History,
   Laptop,
   Loader2,
   Lock,
   MessageSquare,
   MessageSquarePlus,
-  Mic,
   Moon,
-  Paperclip,
   Pin,
   QrCode,
   RefreshCw,
-  Reply,
   Search,
-  Send,
   Shield,
-  Square,
+  Smartphone,
   Sun,
-  Trash2,
   UploadCloud,
   User as UserIcon,
   UserPlus,
-  Volume2,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  getMemoryCachedChannel,
+  readCachedChannel,
+  writeCachedChannel,
+} from "@/lib/chat-cache";
 import { uploadAndCreateItem } from "@/lib/client-upload";
 import { hasAnyAdminPermission, type PermissionKey } from "@/lib/permissions";
 import type {
@@ -59,8 +47,12 @@ import type {
   RealtimeEvent,
   ScopeType,
 } from "@/lib/types";
-import { canonicalDmScopeId, extractUrls, formatBytes } from "@/lib/utils";
+import { canonicalDmScopeId, formatBytes } from "@/lib/utils";
 import { AdminPanel } from "./AdminPanel";
+import { AppsDownloadModal } from "./AppsDownloadModal";
+import { ChannelMediaDrawer } from "./ChannelMediaDrawer";
+import { ChatMessageRow } from "./ChatMessageRow";
+import { ComposerBar } from "./ComposerBar";
 import { ForwardModal } from "./ForwardModal";
 import { InviteView } from "./InviteView";
 import { LinkDeviceModal } from "./LinkDeviceModal";
@@ -121,27 +113,15 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
   return outputArray;
 }
 
-function renderMentionText(text: string, myName: string) {
-  const parts = text.split(/(@all|@[A-Za-z0-9_.\- ]{2,24})/g);
-  return parts.map((part, idx) => {
-    if (!part.startsWith("@") || part.length < 2) {
-      return <span key={idx}>{part}</span>;
-    }
-    const lower = part.slice(1).trim().toLowerCase();
-    const isMe = lower === "all" || lower === myName.toLowerCase();
-    return (
-      <span
-        key={idx}
-        className={`rounded px-1 py-0.2 font-semibold ${
-          isMe
-            ? "bg-amber-400/35 text-amber-950 ring-1 ring-amber-500/40 dark:bg-amber-400/25 dark:text-amber-200"
-            : "bg-sky-500/15 text-sky-700 dark:bg-sky-400/20 dark:text-sky-300"
-        }`}
-      >
-        {part}
-      </span>
-    );
-  });
+function formatDateSeparator(iso: string): string {
+  const date = new Date(iso);
+  const now = new Date();
+  const todayKey = now.toDateString();
+  const yesterday = new Date(now.getTime() - 86_400_000).toDateString();
+  const key = date.toDateString();
+  if (key === todayKey) return "Today";
+  if (key === yesterday) return "Yesterday";
+  return date.toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
 }
 
 export function WorkspaceApp({
@@ -184,6 +164,8 @@ export function WorkspaceApp({
   const lastRoomChannelRef = useRef<ActiveChannel | null>(null);
 
   const [items, setItems] = useState<ItemWithSender[]>([]);
+  const [hasMoreItems, setHasMoreItems] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
   const [loadingItems, setLoadingItems] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -195,23 +177,23 @@ export function WorkspaceApp({
   const mousePullingRef = useRef(false);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const skipNextAutoScrollRef = useRef(false);
 
-  const [composerText, setComposerText] = useState("");
   const [sending, setSending] = useState(false);
   const [uploadStatus, setUploadStatus] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
 
-  const [copiedId, setCopiedId] = useState<string | null>(null);
   const [previewItem, setPreviewItem] = useState<ItemWithSender | null>(null);
   const [devicesModalOpen, setDevicesModalOpen] = useState(false);
   const [adminModalOpen, setAdminModalOpen] = useState(false);
   const [pinModalOpen, setPinModalOpen] = useState(false);
   const [scanModalOpen, setScanModalOpen] = useState(false);
+  const [mediaDrawerOpen, setMediaDrawerOpen] = useState(false);
+  const [appsModalOpen, setAppsModalOpen] = useState(false);
   const [forwardingItem, setForwardingItem] = useState<ItemWithSender | null>(null);
   const [replyingTo, setReplyingTo] = useState<ItemWithSender | null>(null);
-  const [expandedReceiptsId, setExpandedReceiptsId] = useState<string | null>(null);
   const [pinnedBannerOpen, setPinnedBannerOpen] = useState(true);
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -219,19 +201,11 @@ export function WorkspaceApp({
   const [unreadMap, setUnreadMap] = useState<Record<string, number>>(
     bootstrap.unreadCounts || {}
   );
-  const [recordingVoice, setRecordingVoice] = useState(false);
-  const [voiceSeconds, setVoiceSeconds] = useState(0);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const voiceChunksRef = useRef<Blob[]>([]);
-  const voiceTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const voiceCancelRef = useRef(false);
   const [sseConnected, setSseConnected] = useState(false);
 
   const [alertsEnabled, setAlertsEnabled] = useState(false);
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
 
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const folderInputRef = useRef<HTMLInputElement | null>(null);
   const channelRef = useRef(channel);
   channelRef.current = channel;
   const alertsRef = useRef(alertsEnabled);
@@ -244,21 +218,21 @@ export function WorkspaceApp({
   }, [bootstrap.unreadCounts]);
 
   useEffect(() => {
-    if (folderInputRef.current) {
-      folderInputRef.current.setAttribute("webkitdirectory", "");
-      folderInputRef.current.setAttribute("directory", "");
+    if (typeof window === "undefined") return;
+    const tabParam = new URLSearchParams(window.location.search).get("tab");
+    if (tabParam === "rooms" && bootstrap.rooms.length > 0) {
+      const first = bootstrap.rooms[0];
+      const next: ActiveChannel = {
+        scopeType: "room",
+        scopeId: first.id,
+        title: first.name,
+        subtitle: first.description || "Office room",
+      };
+      lastRoomChannelRef.current = next;
+      setChannel(next);
+      setNavTab("rooms");
     }
-  }, [navTab, mobileChatOpen]);
-
-  useEffect(() => {
-    return () => {
-      if (voiceTimerRef.current) clearInterval(voiceTimerRef.current);
-      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
-        voiceCancelRef.current = true;
-        mediaRecorderRef.current.stop();
-      }
-    };
-  }, []);
+  }, [bootstrap.rooms]);
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -313,13 +287,42 @@ export function WorkspaceApp({
 
   const fetchItems = useCallback(
     async (target: ActiveChannel, filter: FilterChip, query: string, silent = false) => {
-      if (!silent) setLoadingItems(true);
+      const canUseCache = filter === "all" && !query.trim();
+      let showedCached = false;
+
+      if (!silent && canUseCache) {
+        const memCached = getMemoryCachedChannel(target.scopeType, target.scopeId);
+        if (memCached) {
+          setItems(memCached.items);
+          setHasMoreItems(memCached.hasMore);
+          setLoadingItems(false);
+          showedCached = true;
+        } else {
+          const idbCached = await readCachedChannel(target.scopeType, target.scopeId);
+          if (
+            idbCached &&
+            channelRef.current.scopeType === target.scopeType &&
+            channelRef.current.scopeId === target.scopeId
+          ) {
+            setItems(idbCached.items);
+            setHasMoreItems(idbCached.hasMore);
+            setLoadingItems(false);
+            showedCached = true;
+          }
+        }
+      }
+
+      if (!silent && !showedCached) {
+        setLoadingItems(true);
+      }
+
       try {
         const params = new URLSearchParams({
           scopeType: target.scopeType,
           scopeId: target.scopeId,
           itemType: filter,
           q: query,
+          limit: "50",
         });
         const res = await fetch(`/api/items?${params.toString()}`, { cache: "no-store" });
         if (res.status === 401) {
@@ -330,8 +333,21 @@ export function WorkspaceApp({
           }
         }
         if (res.ok) {
-          const data = (await res.json()) as { items: ItemWithSender[] };
+          const data = (await res.json()) as { items: ItemWithSender[]; hasMore?: boolean };
+          if (
+            channelRef.current.scopeType !== target.scopeType ||
+            channelRef.current.scopeId !== target.scopeId
+          ) {
+            return;
+          }
+          const nextHasMore = Boolean(data.hasMore);
           setItems(data.items);
+          setHasMoreItems(nextHasMore);
+          if (canUseCache) {
+            writeCachedChannel(target.scopeType, target.scopeId, data.items, nextHasMore).catch(
+              () => {}
+            );
+          }
           setUnreadMap((prev) => {
             const key = `${target.scopeType}:${target.scopeId}`;
             if (!prev[key]) return prev;
@@ -346,6 +362,61 @@ export function WorkspaceApp({
     },
     [onRevoked]
   );
+
+  const loadOlderItems = useCallback(async () => {
+    if (loadingOlder || !hasMoreItems || items.length === 0) return;
+    const target = channelRef.current;
+    const oldest = items[items.length - 1];
+    if (!oldest) return;
+
+    const container = scrollContainerRef.current;
+    const prevHeight = container?.scrollHeight || 0;
+
+    setLoadingOlder(true);
+    try {
+      const params = new URLSearchParams({
+        scopeType: target.scopeType,
+        scopeId: target.scopeId,
+        itemType: typeFilter,
+        q: searchQuery,
+        before: oldest.createdAt,
+        limit: "50",
+      });
+      const res = await fetch(`/api/items?${params.toString()}`, { cache: "no-store" });
+      if (res.ok) {
+        const data = (await res.json()) as { items: ItemWithSender[]; hasMore?: boolean };
+        if (
+          channelRef.current.scopeType !== target.scopeType ||
+          channelRef.current.scopeId !== target.scopeId
+        ) {
+          return;
+        }
+        skipNextAutoScrollRef.current = true;
+        setHasMoreItems(Boolean(data.hasMore));
+        setItems((prev) => {
+          const seen = new Set(prev.map((p) => p.id));
+          const merged = [...prev, ...data.items.filter((d) => !seen.has(d.id))];
+          if (typeFilter === "all" && !searchQuery.trim()) {
+            writeCachedChannel(
+              target.scopeType,
+              target.scopeId,
+              merged,
+              Boolean(data.hasMore)
+            ).catch(() => {});
+          }
+          return merged;
+        });
+        requestAnimationFrame(() => {
+          if (container) {
+            const delta = container.scrollHeight - prevHeight;
+            container.scrollTop += delta;
+          }
+        });
+      }
+    } finally {
+      setLoadingOlder(false);
+    }
+  }, [hasMoreItems, items, loadingOlder, searchQuery, typeFilter]);
 
   useEffect(() => {
     if (navTab === "my_devices" || navTab === "rooms") {
@@ -612,44 +683,53 @@ export function WorkspaceApp({
     setSelectedIds([]);
   };
 
-  const handleSendText = async () => {
-    const trimmed = composerText.trim();
-    if (!trimmed || sending || !canSendText) return;
-    setSending(true);
-    setErrorBanner(null);
-    try {
-      const res = await fetch("/api/items", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          scopeType: channel.scopeType,
-          scopeId: channel.scopeId,
-          textContent: trimmed,
-          replyToItemId: replyingTo?.id,
-        }),
-      });
-      if (res.status === 401) {
-        const err = await res.json().catch(() => ({}));
-        if (err.revoked) {
-          onRevoked();
-          return;
+  const handleSendText = useCallback(
+    async (trimmed: string, replyToItemId?: string): Promise<boolean> => {
+      if (!trimmed || sending || !canSendText) return false;
+      setSending(true);
+      setErrorBanner(null);
+      try {
+        const res = await fetch("/api/items", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            scopeType: channel.scopeType,
+            scopeId: channel.scopeId,
+            textContent: trimmed,
+            replyToItemId,
+          }),
+        });
+        if (res.status === 401) {
+          const err = await res.json().catch(() => ({}));
+          if (err.revoked) {
+            onRevoked();
+            return false;
+          }
         }
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          throw new Error(err.error || "Failed to send");
+        }
+        const data = (await res.json()) as { item: ItemWithSender };
+        setReplyingTo(null);
+        setItems((prev) => {
+          const next = prev.some((i) => i.id === data.item.id) ? prev : [data.item, ...prev];
+          writeCachedChannel(channel.scopeType, channel.scopeId, next, hasMoreItems).catch(
+            () => {}
+          );
+          return next;
+        });
+        scrollToBottom(true);
+        return true;
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : "Failed to send message");
+        return false;
+      } finally {
+        setSending(false);
       }
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.error || "Failed to send");
-      }
-      const data = (await res.json()) as { item: ItemWithSender };
-      setComposerText("");
-      setReplyingTo(null);
-      setItems((prev) => (prev.some((i) => i.id === data.item.id) ? prev : [data.item, ...prev]));
-      scrollToBottom(true);
-    } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "Failed to send message");
-    } finally {
-      setSending(false);
-    }
-  };
+    },
+    [canSendText, channel.scopeId, channel.scopeType, hasMoreItems, onRevoked, scrollToBottom, sending]
+  );
 
   const handleUploadFiles = async (files: File[]) => {
     if (files.length === 0 || !canUploadFiles) return;
@@ -677,60 +757,17 @@ export function WorkspaceApp({
     }
   };
 
-  const handlePasteEvent = async (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    const clipboardItems = Array.from(e.clipboardData?.items || []);
-    const pastedFiles: File[] = [];
-    for (const item of clipboardItems) {
-      if (item.kind === "file") {
-        const f = item.getAsFile();
-        if (f) {
-          const ext = f.type.split("/")[1] || "png";
-          const named =
-            f.name && f.name !== "image.png"
-              ? f
-              : new File([f], `clipboard-${Date.now()}.${ext}`, { type: f.type || "image/png" });
-          pastedFiles.push(named);
-        }
-      }
-    }
-    if (pastedFiles.length > 0 && canUploadFiles) {
-      e.preventDefault();
-      await handleUploadFiles(pastedFiles);
-    }
-  };
+  const handleToggleSelect = useCallback((itemId: string, selected: boolean) => {
+    setSelectedIds((prev) =>
+      selected ? (prev.includes(itemId) ? prev : [...prev, itemId]) : prev.filter((id) => id !== itemId)
+    );
+  }, []);
 
-  const handleQuickPasteButton = async () => {
-    try {
-      if (navigator.clipboard?.read && canUploadFiles) {
-        const clipItems = await navigator.clipboard.read();
-        for (const ci of clipItems) {
-          const imgType = ci.types.find((t) => t.startsWith("image/"));
-          if (imgType) {
-            const blob = await ci.getType(imgType);
-            const ext = imgType.split("/")[1] || "png";
-            const file = new File([blob], `clipboard-${Date.now()}.${ext}`, { type: imgType });
-            await handleUploadFiles([file]);
-            return;
-          }
-        }
-      }
-      const text = await navigator.clipboard.readText();
-      if (text) {
-        setComposerText((prev) => (prev ? `${prev}\n${text}` : text));
-      }
-    } catch {
-      setErrorBanner("Clipboard access blocked by browser — press Ctrl+V inside the text box.");
-    }
-  };
-
-  const handleCopyText = async (id: string, text: string) => {
-    await navigator.clipboard.writeText(text);
-    setCopiedId(id);
+  const handleCopiedToast = useCallback(() => {
     showToast("Copied to clipboard");
-    setTimeout(() => setCopiedId(null), 1800);
-  };
+  }, [showToast]);
 
-  const handleToggleReaction = async (itemId: string, reaction = "super_fire") => {
+  const handleToggleReaction = useCallback(async (itemId: string, reaction = "super_fire") => {
     const res = await fetch(`/api/items/${itemId}/react`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -742,36 +779,42 @@ export function WorkspaceApp({
         prev.map((i) => (i.id === itemId ? { ...i, reactions: data.reactions } : i))
       );
     }
-  };
+  }, []);
 
-  const handleDeleteItem = async (itemId: string) => {
-    const res = await fetch(`/api/items/${itemId}`, { method: "DELETE" });
-    if (res.ok) {
-      setItems((prev) => prev.filter((i) => i.id !== itemId));
-      setSelectedIds((prev) => prev.filter((id) => id !== itemId));
-      await onRefreshBootstrap();
-      showToast("Deleted");
-    } else {
-      const err = await res.json().catch(() => ({}));
-      setErrorBanner(err.error || "Could not delete item");
-    }
-  };
+  const handleDeleteItem = useCallback(
+    async (itemId: string) => {
+      const res = await fetch(`/api/items/${itemId}`, { method: "DELETE" });
+      if (res.ok) {
+        setItems((prev) => prev.filter((i) => i.id !== itemId));
+        setSelectedIds((prev) => prev.filter((id) => id !== itemId));
+        onRefreshBootstrap().catch(() => {});
+        showToast("Deleted");
+      } else {
+        const err = await res.json().catch(() => ({}));
+        setErrorBanner(err.error || "Could not delete item");
+      }
+    },
+    [onRefreshBootstrap, showToast]
+  );
 
-  const handleTogglePin = async (itemId: string) => {
-    const res = await fetch(`/api/items/${itemId}/pin`, { method: "POST" });
-    if (res.ok) {
-      const data = (await res.json()) as { pinnedAt: string | null; pinnedBy: string | null };
-      setItems((prev) =>
-        prev.map((i) =>
-          i.id === itemId ? { ...i, pinnedAt: data.pinnedAt, pinnedBy: data.pinnedBy } : i
-        )
-      );
-      showToast(data.pinnedAt ? "Pinned to channel" : "Unpinned");
-    } else {
-      const err = await res.json().catch(() => ({}));
-      setErrorBanner(err.error || "Could not update pin");
-    }
-  };
+  const handleTogglePin = useCallback(
+    async (itemId: string) => {
+      const res = await fetch(`/api/items/${itemId}/pin`, { method: "POST" });
+      if (res.ok) {
+        const data = (await res.json()) as { pinnedAt: string | null; pinnedBy: string | null };
+        setItems((prev) =>
+          prev.map((i) =>
+            i.id === itemId ? { ...i, pinnedAt: data.pinnedAt, pinnedBy: data.pinnedBy } : i
+          )
+        );
+        showToast(data.pinnedAt ? "Pinned to channel" : "Unpinned");
+      } else {
+        const err = await res.json().catch(() => ({}));
+        setErrorBanner(err.error || "Could not update pin");
+      }
+    },
+    [showToast]
+  );
 
   const handleDownloadZip = async () => {
     if (selectedIds.length === 0 || zipping) return;
@@ -802,57 +845,6 @@ export function WorkspaceApp({
       setErrorBanner(err instanceof Error ? err.message : "ZIP failed");
     } finally {
       setZipping(false);
-    }
-  };
-
-  const startVoiceRecording = async () => {
-    if (recordingVoice || !canUploadFiles) return;
-    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
-      setErrorBanner("Voice recording is not supported in this browser.");
-      return;
-    }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const recorder = new MediaRecorder(stream);
-      voiceChunksRef.current = [];
-      voiceCancelRef.current = false;
-
-      recorder.ondataavailable = (ev) => {
-        if (ev.data.size > 0) voiceChunksRef.current.push(ev.data);
-      };
-      recorder.onstop = async () => {
-        stream.getTracks().forEach((t) => t.stop());
-        if (voiceTimerRef.current) {
-          clearInterval(voiceTimerRef.current);
-          voiceTimerRef.current = null;
-        }
-        setRecordingVoice(false);
-        const canceled = voiceCancelRef.current;
-        setVoiceSeconds(0);
-        if (canceled || voiceChunksRef.current.length === 0) return;
-        const mimeType = recorder.mimeType || "audio/webm";
-        const ext = mimeType.includes("mp4") ? "m4a" : mimeType.includes("ogg") ? "ogg" : "webm";
-        const blob = new Blob(voiceChunksRef.current, { type: mimeType });
-        const file = new File([blob], `voice-note-${Date.now()}.${ext}`, { type: mimeType });
-        await handleUploadFiles([file]);
-      };
-
-      mediaRecorderRef.current = recorder;
-      recorder.start();
-      setRecordingVoice(true);
-      setVoiceSeconds(0);
-      voiceTimerRef.current = setInterval(() => {
-        setVoiceSeconds((s) => s + 1);
-      }, 1000);
-    } catch {
-      setErrorBanner("Microphone permission denied.");
-    }
-  };
-
-  const stopVoiceRecording = (cancel = false) => {
-    voiceCancelRef.current = cancel;
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
-      mediaRecorderRef.current.stop();
     }
   };
 
@@ -965,27 +957,6 @@ export function WorkspaceApp({
     [unreadMap]
   );
 
-  const mentionMatch = composerText.match(/(?:^|\s)@([A-Za-z0-9_.\- ]*)$/);
-  const mentionSuggestions = useMemo(() => {
-    if (!mentionMatch) return [];
-    const query = mentionMatch[1].trim().toLowerCase();
-    const pool = [
-      { id: "all", label: "all", subtitle: "Notify everyone here" },
-      ...bootstrap.staff
-        .filter((s) => s.status === "active" && s.id !== user.id)
-        .map((s) => ({ id: s.id, label: s.name, subtitle: s.roleName })),
-    ];
-    return pool
-      .filter((entry) => entry.label.toLowerCase().includes(query))
-      .slice(0, 6);
-  }, [mentionMatch, bootstrap.staff, user.id]);
-
-  const insertMention = (label: string) => {
-    setComposerText((prev) =>
-      prev.replace(/(^|\s)@([A-Za-z0-9_.\- ]*)$/, `$1@${label} `)
-    );
-  };
-
   const navItems: Array<{
     key: NavTab;
     label: string;
@@ -1053,14 +1024,19 @@ export function WorkspaceApp({
               )}
             </div>
 
-            <div className="min-w-0">
+            <button
+              type="button"
+              onClick={() => setMediaDrawerOpen(true)}
+              className="min-w-0 text-left hover:opacity-80"
+              title="View older Media, PDFs, Files & Links"
+            >
               <h1 className="truncate text-sm font-bold text-slate-900 dark:text-white sm:text-base">
                 {channel.title}
               </h1>
               <p className="truncate text-xs text-slate-500 dark:text-[#8696a0]">
-                {channel.subtitle} · Pull down to refresh
+                {channel.subtitle} · Tap for Media &amp; Docs
               </p>
-            </div>
+            </button>
           </div>
 
           <div className="flex shrink-0 items-center gap-1">
@@ -1075,6 +1051,15 @@ export function WorkspaceApp({
                 <span className="hidden sm:inline">Pair Device</span>
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => setMediaDrawerOpen(true)}
+              className="rounded-full p-2 text-slate-600 transition hover:bg-black/5 dark:text-[#aebac1] dark:hover:bg-white/10"
+              title="Media, Docs & Links (Older files)"
+              aria-label="Open Media and Docs"
+            >
+              <FolderOpen className="h-4 w-4" />
+            </button>
             <button
               type="button"
               onClick={() => {
@@ -1265,9 +1250,19 @@ export function WorkspaceApp({
         )}
       </header>
 
-      {/* Scrollable Chat Canvas with Pull-to-Refresh */}
+      {/* Scrollable Chat Canvas with Pull-to-Refresh + Scroll-Up History Pagination */}
       <div
         ref={scrollContainerRef}
+        onScroll={(e) => {
+          if (
+            e.currentTarget.scrollTop < 72 &&
+            hasMoreItems &&
+            !loadingOlder &&
+            !loadingItems
+          ) {
+            loadOlderItems();
+          }
+        }}
         onTouchStart={handleTouchStart}
         onTouchMove={handleTouchMove}
         onTouchEnd={handleTouchEnd}
@@ -1325,9 +1320,25 @@ export function WorkspaceApp({
           </div>
         ) : (
           <div className="mx-auto flex max-w-4xl flex-col gap-2.5">
-            {orderedItems.map((item) => {
+            {hasMoreItems && (
+              <div className="mb-1 flex justify-center">
+                <button
+                  type="button"
+                  disabled={loadingOlder}
+                  onClick={loadOlderItems}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-white/95 px-4 py-1.5 text-xs font-semibold text-slate-700 shadow-xs transition hover:bg-white disabled:opacity-50 dark:bg-[#202c33] dark:text-slate-200"
+                >
+                  {loadingOlder ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[#00a884]" />
+                  ) : (
+                    <History className="h-3.5 w-3.5 text-[#00a884]" />
+                  )}
+                  {loadingOlder ? "Loading older messages..." : "Load older messages & files"}
+                </button>
+              </div>
+            )}
+            {orderedItems.map((item, idx) => {
               const isMine = item.senderUserId === user.id;
-              const isSenderAdmin = item.senderRole === "admin";
               const canDelete =
                 hasPerm("delete_any_item") || (isMine && hasPerm("delete_own_items"));
               const canPinItem =
@@ -1335,418 +1346,38 @@ export function WorkspaceApp({
                 isMine ||
                 hasPerm("delete_any_item") ||
                 hasPerm("create_rooms");
-              const urls = item.textContent ? extractUrls(item.textContent) : [];
-              const fileUrl = `/api/files/${item.id}`;
-              const downloadUrl = `/api/files/${item.id}?download=1`;
-
-              const superFire = item.reactions?.find((r) => r.reaction === "super_fire");
-              const hasSuperFired = Boolean(superFire?.userIds.includes(user.id));
-              const hasAnySuperFire = Boolean(superFire && superFire.count > 0);
-              const isSelected = selectedIds.includes(item.id);
-              const receiptsList = item.receipts || [];
-              const seenByNames = receiptsList.map((r) => r.userName);
-              const downloadedByNames = receiptsList
-                .filter((r) => Boolean(r.downloadedAt))
-                .map((r) => r.userName);
-              const seenCount = seenByNames.length;
-              const downloadedCount = downloadedByNames.length;
-              const receiptsExpanded = expandedReceiptsId === item.id;
-
-              const bubbleClass = isSenderAdmin
-                ? `gold-admin-bubble ${isMine ? "rounded-tr-sm" : "rounded-tl-sm"}`
-                : isMine
-                ? "rounded-tr-sm bg-[#d9fdd3] text-slate-900 dark:bg-[#005c4b] dark:text-white"
-                : "rounded-tl-sm bg-white text-slate-900 dark:bg-[#202c33] dark:text-slate-100";
+              const dateLabel = formatDateSeparator(item.createdAt);
+              const prevDateLabel =
+                idx > 0 ? formatDateSeparator(orderedItems[idx - 1].createdAt) : null;
+              const showDateDivider = dateLabel !== prevDateLabel;
 
               return (
-                <div
-                  key={item.id}
-                  id={`item-${item.id}`}
-                  className={`flex flex-col ${isMine ? "items-end" : "items-start"}`}
-                >
-                  <div
-                    className={`group relative max-w-[88%] rounded-2xl px-3.5 py-2.5 shadow-xs sm:max-w-[74%] ${bubbleClass} ${
-                      hasAnySuperFire ? "super-fire-bubble" : ""
-                    }`}
-                  >
-                    <div className="mb-1 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                        {selectMode && Boolean(item.storageKey) && (
-                          <input
-                            type="checkbox"
-                            checked={isSelected}
-                            onChange={(e) => {
-                              if (e.target.checked) {
-                                setSelectedIds((prev) => [...prev, item.id]);
-                              } else {
-                                setSelectedIds((prev) => prev.filter((id) => id !== item.id));
-                              }
-                            }}
-                            className="h-3.5 w-3.5 accent-[#00a884]"
-                            aria-label={`Select ${item.fileName || "file"}`}
-                          />
-                        )}
-                        {isSenderAdmin ? (
-                          <span className="inline-flex items-center gap-1.5">
-                            <span className="aurora-name rounded-md bg-white/80 px-1.5 py-0.5 font-extrabold tracking-tight dark:bg-slate-950/85">
-                              {item.senderName}
-                            </span>
-                            <span className="inline-flex items-center gap-0.5 rounded-full bg-gradient-to-r from-amber-500 via-yellow-300 to-amber-600 px-2 py-0.5 text-[9.5px] font-black uppercase tracking-wider text-amber-950 shadow-xs ring-1 ring-amber-800/30">
-                              <Crown className="h-2.5 w-2.5" />
-                              Admin
-                            </span>
-                          </span>
-                        ) : (
-                          !isMine && (
-                            <span className="truncate font-bold text-[#008069] dark:text-[#53bdeb]">
-                              {item.senderName}
-                            </span>
-                          )
-                        )}
-                        {item.senderDeviceLabel && (
-                          <span className="truncate text-[10px] opacity-65">
-                            {item.senderDeviceLabel}
-                          </span>
-                        )}
-                        {item.pinnedAt && (
-                          <span className="inline-flex items-center gap-0.5 rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[9.5px] font-bold text-amber-800 dark:text-amber-200">
-                            <Pin className="h-2.5 w-2.5" />
-                            Pinned
-                          </span>
-                        )}
-                        {item.forwardedFromName && (
-                          <span className="inline-flex items-center gap-0.5 text-[10px] italic opacity-75">
-                            <Forward className="h-2.5 w-2.5" />
-                            Forwarded ({item.forwardedFromName})
-                          </span>
-                        )}
-                      </div>
-                      <div className="flex items-center gap-1">
-                        {canSendText && (
-                          <button
-                            type="button"
-                            onClick={() => setReplyingTo(item)}
-                            className="rounded-md p-1 opacity-70 transition hover:bg-black/10 hover:opacity-100 dark:hover:bg-white/10"
-                            title="Reply / Quote"
-                            aria-label="Reply"
-                          >
-                            <Reply className="h-3 w-3" />
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => setForwardingItem(item)}
-                          className="rounded-md p-1 opacity-70 transition hover:bg-black/10 hover:opacity-100 dark:hover:bg-white/10"
-                          title="Forward to another Room or Chat"
-                          aria-label="Forward"
-                        >
-                          <Forward className="h-3 w-3" />
-                        </button>
-                        {canPinItem && (
-                          <button
-                            type="button"
-                            onClick={() => handleTogglePin(item.id)}
-                            className={`rounded-md p-1 transition hover:bg-black/10 dark:hover:bg-white/10 ${
-                              item.pinnedAt ? "text-amber-600 opacity-100" : "opacity-70 hover:opacity-100"
-                            }`}
-                            title={item.pinnedAt ? "Unpin message" : "Pin important circular"}
-                            aria-label={item.pinnedAt ? "Unpin message" : "Pin message"}
-                          >
-                            <Pin className="h-3 w-3" />
-                          </button>
-                        )}
-                        {item.textContent && (
-                          <button
-                            type="button"
-                            onClick={() => handleCopyText(item.id, item.textContent!)}
-                            className="rounded-md px-1.5 py-0.5 text-[10px] font-medium opacity-75 transition hover:bg-black/10 hover:opacity-100 dark:hover:bg-white/10"
-                            title="Copy text"
-                          >
-                            {copiedId === item.id ? (
-                              <span className="inline-flex items-center gap-0.5 text-emerald-700 dark:text-emerald-300">
-                                <Check className="h-3 w-3" /> Copied
-                              </span>
-                            ) : (
-                              <span className="inline-flex items-center gap-0.5">
-                                <Copy className="h-3 w-3" /> Copy
-                              </span>
-                            )}
-                          </button>
-                        )}
-                        {canDelete && (
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteItem(item.id)}
-                            className="rounded-md p-0.5 opacity-60 transition hover:bg-rose-500/15 hover:text-rose-600 hover:opacity-100 dark:hover:text-rose-400"
-                            title="Delete"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        )}
-                      </div>
+                <div key={item.id} className="space-y-2.5">
+                  {showDateDivider && (
+                    <div className="my-1 flex justify-center">
+                      <span className="rounded-full bg-white/90 px-3 py-0.5 text-[11px] font-semibold text-slate-600 shadow-2xs dark:bg-[#202c33] dark:text-[#8696a0]">
+                        {dateLabel}
+                      </span>
                     </div>
-
-                    {item.replyTo && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          document
-                            .getElementById(`item-${item.replyTo!.id}`)
-                            ?.scrollIntoView({ behavior: "smooth", block: "center" });
-                        }}
-                        className="mb-1.5 block w-full rounded-lg border-l-4 border-[#00a884] bg-black/5 px-2.5 py-1.5 text-left text-[11px] hover:bg-black/10 dark:bg-black/25"
-                      >
-                        <div className="font-bold opacity-90">{item.replyTo.senderName}</div>
-                        <div className="truncate opacity-75">
-                          {item.replyTo.preview || "Attachment"}
-                        </div>
-                      </button>
-                    )}
-
-                    {item.itemType === "image" && item.storageKey && (
-                      <div className="mb-1.5">
-                        <button
-                          type="button"
-                          onClick={() => setPreviewItem(item)}
-                          className="block overflow-hidden rounded-xl bg-black/5"
-                        >
-                          <img
-                            src={fileUrl}
-                            alt={item.fileName || "Shared photo"}
-                            className="max-h-72 w-auto object-contain"
-                          />
-                        </button>
-                        <div className="mt-1 flex items-center justify-between gap-2 text-[11px] opacity-75">
-                          <span className="inline-flex items-center gap-1 truncate">
-                            <ImageIcon className="h-3 w-3" />
-                            {item.fileName} · {formatBytes(item.fileSize)}
-                          </span>
-                          <a href={downloadUrl} className="font-semibold hover:underline">
-                            Save
-                          </a>
-                        </div>
-                      </div>
-                    )}
-
-                    {item.itemType === "video" && item.storageKey && (
-                      <div className="mb-1.5">
-                        <video
-                          src={fileUrl}
-                          controls
-                          preload="metadata"
-                          playsInline
-                          className="max-h-72 w-full rounded-xl bg-black"
-                        />
-                        <div className="mt-1 flex items-center justify-between gap-2 text-[11px] opacity-75">
-                          <span className="inline-flex items-center gap-1 truncate">
-                            <Film className="h-3 w-3" />
-                            {item.fileName} · {formatBytes(item.fileSize)}
-                          </span>
-                          <div className="flex items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() => setPreviewItem(item)}
-                              className="font-semibold hover:underline"
-                            >
-                              Expand
-                            </button>
-                            <a href={downloadUrl} className="font-semibold hover:underline">
-                              Save
-                            </a>
-                          </div>
-                        </div>
-                      </div>
-                    )}
-
-                    {item.itemType === "audio" && item.storageKey && (
-                      <div className="mb-1.5 rounded-xl bg-black/5 p-2.5 dark:bg-black/25">
-                        <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px]">
-                          <span className="inline-flex items-center gap-1.5 font-semibold">
-                            <Volume2 className="h-3.5 w-3.5 text-[#00a884]" />
-                            {item.fileName || "Voice Note"}
-                          </span>
-                          <a href={downloadUrl} className="font-semibold hover:underline">
-                            Save
-                          </a>
-                        </div>
-                        <audio src={fileUrl} controls preload="metadata" className="h-9 w-full min-w-[210px]" />
-                      </div>
-                    )}
-
-                    {(item.itemType === "pdf" || item.itemType === "file") && item.storageKey && (
-                      <div className="mb-1.5 flex items-center justify-between gap-3 rounded-xl bg-black/5 p-2.5 dark:bg-black/25">
-                        <div className="flex min-w-0 items-center gap-2.5">
-                          <div
-                            className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg ${
-                              item.itemType === "pdf"
-                                ? "bg-rose-500/15 text-rose-600 dark:text-rose-400"
-                                : "bg-sky-500/15 text-sky-600 dark:text-sky-400"
-                            }`}
-                          >
-                            {item.itemType === "pdf" ? (
-                              <FileText className="h-4 w-4" />
-                            ) : (
-                              <FileIcon className="h-4 w-4" />
-                            )}
-                          </div>
-                          <div className="min-w-0">
-                            <div className="truncate text-xs font-semibold">
-                              {item.fileName}
-                            </div>
-                            <div className="text-[10px] opacity-70">
-                              {formatBytes(item.fileSize)}
-                            </div>
-                          </div>
-                        </div>
-                        <div className="flex shrink-0 items-center gap-1.5">
-                          {item.itemType === "pdf" && (
-                            <button
-                              type="button"
-                              onClick={() => setPreviewItem(item)}
-                              className="inline-flex items-center gap-1 rounded-lg bg-white/80 px-2 py-1 text-[11px] font-semibold text-slate-800 hover:bg-white dark:bg-white/10 dark:text-white"
-                            >
-                              <Eye className="h-3 w-3" />
-                              View
-                            </button>
-                          )}
-                          <a
-                            href={downloadUrl}
-                            className="inline-flex items-center gap-1 rounded-lg bg-[#00a884] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#008f6f]"
-                          >
-                            <Download className="h-3 w-3" />
-                            Get
-                          </a>
-                        </div>
-                      </div>
-                    )}
-
-                    {item.textContent && (
-                      <div>
-                        <p className="whitespace-pre-wrap break-words text-[13.5px] leading-relaxed">
-                          {renderMentionText(item.textContent, user.name)}
-                        </p>
-                        {urls.length > 0 && (
-                          <div className="mt-1.5 flex flex-wrap gap-1.5">
-                            {urls.map((u) => (
-                              <a
-                                key={u}
-                                href={u}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex items-center gap-1 rounded-lg bg-black/5 px-2 py-0.5 text-[11px] font-medium text-[#027eb5] hover:underline dark:bg-black/20 dark:text-[#53bdeb]"
-                              >
-                                <ExternalLink className="h-3 w-3" />
-                                <span className="max-w-[220px] truncate">{u}</span>
-                              </a>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    )}
-
-                    <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => handleToggleReaction(item.id, "super_fire")}
-                          title={
-                            superFire?.userNames.length
-                              ? `Super Fire by: ${superFire.userNames.join(", ")}`
-                              : "React Super Fire"
-                          }
-                          className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold transition active:scale-95 ${
-                            hasSuperFired
-                              ? "bg-gradient-to-r from-orange-500 via-amber-500 to-rose-500 text-white shadow-xs"
-                              : hasAnySuperFire
-                              ? "bg-orange-500/15 text-orange-700 hover:bg-orange-500/25 dark:bg-orange-500/25 dark:text-orange-200"
-                              : "bg-black/5 opacity-75 hover:bg-orange-500/15 hover:text-orange-600 hover:opacity-100 dark:bg-white/10"
-                          }`}
-                        >
-                          <Flame
-                            className={`h-3.5 w-3.5 ${
-                              hasAnySuperFire ? "fire-flame-icon text-orange-300" : ""
-                            }`}
-                          />
-                          <span>Super Fire</span>
-                          {hasAnySuperFire && (
-                            <span className="ml-0.5 rounded-full bg-black/20 px-1.5 text-[10px]">
-                              {superFire!.count}
-                            </span>
-                          )}
-                        </button>
-
-                        {superFire && superFire.userNames.length > 0 && (
-                          <div className="flex flex-wrap items-center gap-1">
-                            {superFire.userNames.slice(0, 5).map((rName, idx) => (
-                              <span
-                                key={`${rName}-${idx}`}
-                                className="inline-flex items-center gap-0.5 rounded-full border border-orange-400/50 bg-gradient-to-r from-orange-500/20 to-amber-500/20 px-2 py-0.5 text-[10px] font-bold text-orange-800 dark:text-orange-200"
-                              >
-                                <span aria-hidden="true">🔥</span>
-                                {rName}
-                              </span>
-                            ))}
-                            {superFire.userNames.length > 5 && (
-                              <span
-                                title={superFire.userNames.join(", ")}
-                                className="rounded-full bg-orange-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-orange-700 dark:text-orange-200"
-                              >
-                                +{superFire.userNames.length - 5}
-                              </span>
-                            )}
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="flex items-center gap-2 text-[10px] opacity-70">
-                        {(seenCount > 0 || downloadedCount > 0) && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExpandedReceiptsId(receiptsExpanded ? null : item.id)
-                            }
-                            className="inline-flex items-center gap-1 rounded px-1 py-0.5 font-medium hover:bg-black/10 dark:hover:bg-white/10"
-                            title="View Seen & Downloaded details"
-                          >
-                            <Eye className="h-3 w-3" />
-                            {seenCount}
-                            {Boolean(item.storageKey) && (
-                              <>
-                                <span>·</span>
-                                <Download className="h-3 w-3" />
-                                {downloadedCount}
-                              </>
-                            )}
-                          </button>
-                        )}
-                        <span>
-                          {new Date(item.createdAt).toLocaleTimeString([], {
-                            hour: "2-digit",
-                            minute: "2-digit",
-                          })}
-                        </span>
-                      </div>
-                    </div>
-
-                    {receiptsExpanded && receiptsList.length > 0 && (
-                      <div className="mt-1.5 rounded-lg bg-black/5 px-2.5 py-1.5 text-[10.5px] dark:bg-black/25">
-                        <div>
-                          <span className="font-semibold">Viewed ({seenCount}):</span>{" "}
-                          {seenByNames.length > 0
-                            ? seenByNames.join(", ")
-                            : "No other viewers yet"}
-                        </div>
-                        {Boolean(item.storageKey) && (
-                          <div className="mt-0.5">
-                            <span className="font-semibold">Downloaded ({downloadedCount}):</span>{" "}
-                            {downloadedByNames.length > 0
-                              ? downloadedByNames.join(", ")
-                              : "None yet"}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
+                  )}
+                  <ChatMessageRow
+                    item={item}
+                    currentUserId={user.id}
+                    currentUserName={user.name}
+                    canSendText={canSendText}
+                    canDelete={canDelete}
+                    canPin={canPinItem}
+                    selectMode={selectMode}
+                    isSelected={selectedIds.includes(item.id)}
+                    onToggleSelect={handleToggleSelect}
+                    onReply={setReplyingTo}
+                    onForward={setForwardingItem}
+                    onTogglePin={handleTogglePin}
+                    onToggleReaction={handleToggleReaction}
+                    onDelete={handleDeleteItem}
+                    onPreview={setPreviewItem}
+                    onCopied={handleCopiedToast}
+                  />
                 </div>
               );
             })}
@@ -1755,220 +1386,25 @@ export function WorkspaceApp({
         )}
       </div>
 
-      {/* Bottom Composer */}
-      <footer
-        className={`border-t border-slate-200 bg-[#f0f2f5] px-3 py-2.5 dark:border-slate-800 dark:bg-[#202c33] sm:px-5 ${
-          !showBackOnMobile ? "pb-20 md:pb-2.5" : ""
-        }`}
-      >
-        <div className="mx-auto max-w-4xl">
-          {isDmBlocked || (!canSendText && !canUploadFiles) ? (
-            <div className="flex items-center justify-center gap-2 rounded-2xl bg-white px-4 py-2.5 text-xs text-slate-500 dark:bg-[#111b21] dark:text-[#8696a0]">
-              <Lock className="h-4 w-4" />
-              {isDmBlocked
-                ? "Direct messaging is disabled for your current role."
-                : `Read-only mode (${user.roleName}): you can view and download items here.`}
-            </div>
-          ) : (
-            <>
-              {uploadStatus && (
-                <div className="mb-2 flex items-center gap-2 rounded-xl bg-white px-3 py-1.5 text-xs font-medium text-[#008069] shadow-2xs dark:bg-[#111b21] dark:text-[#00a884]">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  {uploadStatus}
-                </div>
-              )}
-
-              {replyingTo && (
-                <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border-l-4 border-[#00a884] bg-white px-3 py-2 text-xs shadow-2xs dark:bg-[#111b21]">
-                  <div className="min-w-0 flex-1">
-                    <div className="font-bold text-[#008069] dark:text-[#00a884]">
-                      Replying to {replyingTo.senderName}
-                    </div>
-                    <div className="truncate text-slate-600 dark:text-slate-300">
-                      {replyingTo.fileName || replyingTo.textContent || "Message"}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setReplyingTo(null)}
-                    className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
-                    aria-label="Cancel reply"
-                  >
-                    <X className="h-4 w-4" />
-                  </button>
-                </div>
-              )}
-
-              {mentionSuggestions.length > 0 && canSendText && (
-                <div className="mb-2 flex flex-wrap gap-1.5 rounded-xl border border-slate-200 bg-white p-2 shadow-sm dark:border-slate-700 dark:bg-[#111b21]">
-                  {mentionSuggestions.map((m) => (
-                    <button
-                      key={m.id}
-                      type="button"
-                      onClick={() => insertMention(m.label)}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#f0f2f5] px-2.5 py-1 text-xs font-semibold text-slate-800 hover:bg-[#00a884] hover:text-white dark:bg-[#202c33] dark:text-slate-100"
-                    >
-                      <span>@{m.label}</span>
-                      <span className="text-[10px] opacity-65">{m.subtitle}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              {recordingVoice ? (
-                <div className="flex items-center justify-between gap-3 rounded-2xl bg-white px-4 py-2.5 shadow-2xs dark:bg-[#2a3942]">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-rose-600 dark:text-rose-400">
-                    <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-rose-500" />
-                    Recording Voice Note ·{" "}
-                    {`${Math.floor(voiceSeconds / 60)}:${String(voiceSeconds % 60).padStart(2, "0")}`}
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => stopVoiceRecording(true)}
-                      className="rounded-xl border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 dark:border-slate-600 dark:text-slate-200"
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => stopVoiceRecording(false)}
-                      className="inline-flex items-center gap-1 rounded-xl bg-[#00a884] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#008f6f]"
-                    >
-                      <Square className="h-3 w-3 fill-current" />
-                      Send Voice
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <div className="space-y-1.5">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {canUploadFiles && (
-                      <>
-                        <input
-                          ref={fileInputRef}
-                          type="file"
-                          multiple
-                          className="hidden"
-                          onChange={async (e) => {
-                            const list = Array.from(e.target.files || []);
-                            e.target.value = "";
-                            await handleUploadFiles(list);
-                          }}
-                        />
-                        <input
-                          ref={folderInputRef}
-                          type="file"
-                          multiple
-                          className="hidden"
-                          onChange={async (e) => {
-                            const list = Array.from(e.target.files || []);
-                            e.target.value = "";
-                            await handleUploadFiles(list);
-                          }}
-                        />
-                        <button
-                          type="button"
-                          disabled={sending}
-                          onClick={() => fileInputRef.current?.click()}
-                          className="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 shadow-2xs transition hover:bg-slate-100 disabled:opacity-50 dark:bg-[#2a3942] dark:text-[#d1d7db]"
-                          title="Attach Photos, Videos, PDFs, or Files"
-                          aria-label="Attach files"
-                        >
-                          <Paperclip className="h-3.5 w-3.5 text-[#00a884]" />
-                          <span>Files</span>
-                        </button>
-                        <button
-                          type="button"
-                          disabled={sending}
-                          onClick={() => setScanModalOpen(true)}
-                          className="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 shadow-2xs transition hover:bg-slate-100 disabled:opacity-50 dark:bg-[#2a3942] dark:text-[#d1d7db]"
-                          title="Scan pages to PDF"
-                          aria-label="Scan to PDF"
-                        >
-                          <Camera className="h-3.5 w-3.5 text-indigo-500 dark:text-indigo-400" />
-                          <span>Scan PDF</span>
-                        </button>
-                        <button
-                          type="button"
-                          disabled={sending}
-                          onClick={() => folderInputRef.current?.click()}
-                          className="hidden items-center gap-1 rounded-full bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 shadow-2xs transition hover:bg-slate-100 disabled:opacity-50 dark:bg-[#2a3942] dark:text-[#d1d7db] sm:inline-flex"
-                          title="Upload an entire Folder"
-                          aria-label="Upload folder"
-                        >
-                          <FolderUp className="h-3.5 w-3.5 text-amber-500" />
-                          <span>Folder</span>
-                        </button>
-                      </>
-                    )}
-
-                    {canSendText && (
-                      <button
-                        type="button"
-                        disabled={sending}
-                        onClick={handleQuickPasteButton}
-                        className="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 shadow-2xs transition hover:bg-slate-100 disabled:opacity-50 dark:bg-[#2a3942] dark:text-[#d1d7db]"
-                        title="Paste clipboard text or image"
-                        aria-label="Paste from clipboard"
-                      >
-                        <ClipboardPaste className="h-3.5 w-3.5 text-sky-500" />
-                        <span>Paste</span>
-                      </button>
-                    )}
-                  </div>
-
-                  <div className="flex items-end gap-2">
-                    {canSendText && (
-                      <div className="min-w-0 flex-1 rounded-2xl bg-white px-4 py-2 shadow-2xs dark:bg-[#2a3942]">
-                        <textarea
-                          rows={1}
-                          value={composerText}
-                          onChange={(e) => setComposerText(e.target.value)}
-                          onPaste={handlePasteEvent}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter" && !e.shiftKey) {
-                              e.preventDefault();
-                              handleSendText();
-                            }
-                          }}
-                          placeholder={`Message ${channel.title} (type @ to mention, Ctrl+V screenshot)...`}
-                          className="max-h-28 w-full resize-none bg-transparent text-sm text-slate-900 outline-none placeholder:text-slate-400 dark:text-white"
-                        />
-                      </div>
-                    )}
-
-                    {canUploadFiles && (
-                      <button
-                        type="button"
-                        disabled={sending}
-                        onClick={startVoiceRecording}
-                        className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white text-slate-600 shadow-2xs transition hover:bg-slate-100 disabled:opacity-50 dark:bg-[#2a3942] dark:text-[#aebac1]"
-                        title="Record Voice Note"
-                        aria-label="Record voice note"
-                      >
-                        <Mic className="h-4.5 w-4.5" />
-                      </button>
-                    )}
-
-                    {canSendText && (
-                      <button
-                        type="button"
-                        disabled={sending || !composerText.trim()}
-                        onClick={handleSendText}
-                        className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#00a884] text-white shadow-sm transition hover:bg-[#008f6f] disabled:opacity-40"
-                        aria-label="Send message"
-                      >
-                        <Send className="h-4 w-4" />
-                      </button>
-                    )}
-                  </div>
-                </div>
-              )}
-            </>
-          )}
-        </div>
-      </footer>
+      {/* Bottom Composer (state-isolated for lag-free typing) */}
+      <ComposerBar
+        channelTitle={channel.title}
+        userId={user.id}
+        roleName={user.roleName}
+        staff={bootstrap.staff}
+        isDmBlocked={isDmBlocked}
+        canSendText={canSendText}
+        canUploadFiles={canUploadFiles}
+        sending={sending}
+        uploadStatus={uploadStatus}
+        replyingTo={replyingTo}
+        showMobileBottomNavPadding={!showBackOnMobile}
+        onCancelReply={() => setReplyingTo(null)}
+        onSendText={handleSendText}
+        onUploadFiles={handleUploadFiles}
+        onOpenScanModal={() => setScanModalOpen(true)}
+        onError={setErrorBanner}
+      />
     </section>
   );
 
@@ -2048,6 +1484,15 @@ export function WorkspaceApp({
         </div>
 
         <div className="flex w-full flex-col items-center gap-2 px-2">
+          <button
+            type="button"
+            onClick={() => setAppsModalOpen(true)}
+            className="flex h-10 w-10 items-center justify-center rounded-xl text-slate-400 hover:bg-white/5 hover:text-[#00a884]"
+            title="Get Windows & Mobile Apps"
+            aria-label="Get Windows and Mobile Apps"
+          >
+            <Smartphone className="h-4 w-4" />
+          </button>
           <button
             type="button"
             onClick={toggleDarkMode}
@@ -2292,6 +1737,7 @@ export function WorkspaceApp({
           onToggleDarkMode={toggleDarkMode}
           onToggleAlerts={toggleAlerts}
           onInstallPwa={handleInstallPwa}
+          onOpenAppsModal={() => setAppsModalOpen(true)}
           onOpenPinModal={() => setPinModalOpen(true)}
           onLockNow={onLockNow}
           onOpenAdminConsole={() => setAdminModalOpen(true)}
@@ -2341,6 +1787,24 @@ export function WorkspaceApp({
       )}
 
       <PreviewModal item={previewItem} onClose={() => setPreviewItem(null)} />
+      <ChannelMediaDrawer
+        open={mediaDrawerOpen}
+        scopeType={channel.scopeType}
+        scopeId={channel.scopeId}
+        title={channel.title}
+        initialItems={items}
+        onClose={() => setMediaDrawerOpen(false)}
+        onPreviewItem={(it) => {
+          setMediaDrawerOpen(false);
+          setPreviewItem(it);
+        }}
+      />
+      <AppsDownloadModal
+        open={appsModalOpen}
+        canInstallPwa={Boolean(installPrompt)}
+        onInstallPwa={handleInstallPwa}
+        onClose={() => setAppsModalOpen(false)}
+      />
       <ForwardModal
         item={forwardingItem}
         bootstrap={bootstrap}
