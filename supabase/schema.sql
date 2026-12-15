@@ -54,12 +54,14 @@ create table if not exists rooms (
   is_default boolean not null default false,
   auto_expire_days integer,
   announcement_only boolean not null default false,
+  encrypted boolean not null default false,
   created_by text not null references users(id),
   created_at timestamptz not null default now()
 );
 
 alter table rooms add column if not exists auto_expire_days integer;
 alter table rooms add column if not exists announcement_only boolean not null default false;
+alter table rooms add column if not exists encrypted boolean not null default false;
 
 create table if not exists room_members (
   room_id text not null references rooms(id) on delete cascade,
@@ -115,6 +117,14 @@ create table if not exists items (
   task_due_at timestamptz,
   approved_by text,
   approved_at timestamptz,
+  extracted_text text,
+  view_once boolean not null default false,
+  view_once_opened_by jsonb not null default '[]'::jsonb,
+  form_type text,
+  form_status text,
+  form_data jsonb,
+  form_decided_by text,
+  is_encrypted boolean not null default false,
   created_at timestamptz not null default now()
 );
 
@@ -133,6 +143,14 @@ alter table items add column if not exists task_status text;
 alter table items add column if not exists task_due_at timestamptz;
 alter table items add column if not exists approved_by text;
 alter table items add column if not exists approved_at timestamptz;
+alter table items add column if not exists extracted_text text;
+alter table items add column if not exists view_once boolean not null default false;
+alter table items add column if not exists view_once_opened_by jsonb not null default '[]'::jsonb;
+alter table items add column if not exists form_type text;
+alter table items add column if not exists form_status text;
+alter table items add column if not exists form_data jsonb;
+alter table items add column if not exists form_decided_by text;
+alter table items add column if not exists is_encrypted boolean not null default false;
 
 create index if not exists idx_items_file_hash on items(file_hash);
 

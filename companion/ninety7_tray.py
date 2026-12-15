@@ -78,7 +78,8 @@ def write_clipboard_text(text: str) -> None:
 
 
 def build_tray_icon() -> Image.Image:
-    ico_path = Path(__file__).resolve().parent / "ninety7_icon.ico"
+    base_dir = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    ico_path = base_dir / "ninety7_icon.ico"
     if ico_path.exists():
         try:
             return Image.open(ico_path).convert("RGBA").resize((64, 64))
@@ -175,6 +176,8 @@ class Ninety7TrayApp:
         self.rooms: list[dict] = []
         self.latest_items: list[dict] = []
         self.seen_ids: set[str] = set()
+        self.auto_sync = bool(cfg.get("autoClipSync", False))
+        self.last_clip_text = ""
         self.stop_event = threading.Event()
         self.icon = pystray.Icon(
             "ninety7-connect",
@@ -217,6 +220,11 @@ class Ninety7TrayApp:
                 enabled=bool(room_items),
             ),
             pystray.MenuItem("Copy Latest Received Text", self.copy_latest_text),
+            pystray.MenuItem(
+                "Auto-Sync PC Clipboard (My Devices)",
+                self.toggle_auto_sync,
+                checked=lambda _: self.auto_sync,
+            ),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Open Desktop App Window", self.open_web, default=True),
             pystray.MenuItem("Unpair & Reset Config", self.reset_pairing),
@@ -373,6 +381,28 @@ class Ninety7TrayApp:
         except Exception:
             pass
 
+    def toggle_auto_sync(self) -> None:
+        self.auto_sync = not self.auto_sync
+        self.cfg["autoClipSync"] = self.auto_sync
+        save_config(self.cfg)
+        if self.auto_sync:
+            self.last_clip_text = read_clipboard_text()
+            self.icon.notify("Copied PC text now syncs automatically.", "Auto-Clipboard ON")
+        else:
+            self.icon.notify("Auto-Clipboard paused.", "Auto-Clipboard OFF")
+
+    def _clipboard_watch_loop(self) -> None:
+        while not self.stop_event.is_set():
+            try:
+                if self.auto_sync:
+                    cur = read_clipboard_text()
+                    if cur and cur != self.last_clip_text:
+                        self.last_clip_text = cur
+                        self.send_clipboard("personal", self.cfg["userId"], "My Devices")
+            except Exception:
+                pass
+            self.stop_event.wait(2.2)
+
     def _poll_loop(self) -> None:
         first_sync = True
         while not self.stop_event.is_set():
@@ -404,9 +434,16 @@ class Ninety7TrayApp:
                             if item["id"] not in self.seen_ids:
                                 self.seen_ids.add(item["id"])
                                 if item.get("senderDeviceId") != self.cfg["deviceId"]:
-                                    preview = item.get("fileName") or (
-                                        item.get("textContent") or ""
-                                    )[:90]
+                                    txt = item.get("textContent") or ""
+                                    if (
+                                        self.auto_sync
+                                        and item.get("scopeType") == "personal"
+                                        and txt
+                                        and not item.get("fileName")
+                                    ):
+                                        self.last_clip_text = txt
+                                        write_clipboard_text(txt)
+                                    preview = item.get("fileName") or txt[:90]
                                     self.icon.notify(
                                         preview or "New shared item",
                                         f"{item.get('senderName', 'Staff')} · Ninety7 Connect",
@@ -420,6 +457,8 @@ class Ninety7TrayApp:
         worker.start()
         hotkey = threading.Thread(target=self._hotkey_loop, daemon=True)
         hotkey.start()
+        clip_watcher = threading.Thread(target=self._clipboard_watch_loop, daemon=True)
+        clip_watcher.start()
         self.icon.run()
 
 

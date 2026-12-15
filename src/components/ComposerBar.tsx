@@ -6,7 +6,10 @@ import {
   Camera,
   CheckCircle2,
   CheckSquare,
+  ClipboardList,
   ClipboardPaste,
+  EyeOff,
+  FileText,
   FolderUp,
   Loader2,
   Lock,
@@ -41,14 +44,18 @@ interface ComposerBarProps {
     text: string,
     replyToItemId?: string,
     allowAck?: boolean,
-    opts?: { scheduledFor?: string | null; taskAssigneeId?: string | null }
+    opts?: { scheduledFor?: string | null; taskAssigneeId?: string | null; viewOnce?: boolean }
   ) => Promise<boolean>;
   onUploadFiles: (
     files: File[],
-    opts?: { scheduledFor?: string | null; taskAssigneeId?: string | null }
+    opts?: { scheduledFor?: string | null; taskAssigneeId?: string | null; viewOnce?: boolean }
   ) => Promise<void>;
   onOpenScanModal: () => void;
   onOpenPollModal: () => void;
+  onOpenTemplatesModal?: (mode: "templates" | "forms") => void;
+  injectedTemplateText?: string | null;
+  onClearInjectedTemplate?: () => void;
+  isVaultRoom?: boolean;
   onTyping: () => void;
   onError: (msg: string) => void;
 }
@@ -72,11 +79,16 @@ export function ComposerBar({
   onUploadFiles,
   onOpenScanModal,
   onOpenPollModal,
+  onOpenTemplatesModal,
+  injectedTemplateText,
+  onClearInjectedTemplate,
+  isVaultRoom = false,
   onTyping,
   onError,
 }: ComposerBarProps) {
   const [composerText, setComposerText] = useState("");
   const [allowAck, setAllowAck] = useState(false);
+  const [viewOnce, setViewOnce] = useState(false);
   const [compressPhotos, setCompressPhotos] = useState(true);
   const [scheduleOpen, setScheduleOpen] = useState(false);
   const [scheduledFor, setScheduledFor] = useState("");
@@ -99,6 +111,13 @@ export function ComposerBar({
       folderInputRef.current.setAttribute("directory", "");
     }
   }, []);
+
+  useEffect(() => {
+    if (injectedTemplateText) {
+      setComposerText(injectedTemplateText);
+      onClearInjectedTemplate?.();
+    }
+  }, [injectedTemplateText, onClearInjectedTemplate]);
 
   useEffect(() => {
     return () => {
@@ -134,6 +153,7 @@ export function ComposerBar({
   const currentOpts = () => ({
     scheduledFor: scheduleOpen && scheduledFor ? new Date(scheduledFor).toISOString() : null,
     taskAssigneeId: taskAssigneeId || null,
+    viewOnce,
   });
 
   const prepareAndUpload = async (rawFiles: File[]) => {
@@ -145,6 +165,7 @@ export function ComposerBar({
     setScheduleOpen(false);
     setTaskAssigneeId("");
     setTaskMenuOpen(false);
+    setViewOnce(false);
   };
 
   const handleSubmit = async () => {
@@ -154,6 +175,7 @@ export function ComposerBar({
     if (ok) {
       setComposerText("");
       setAllowAck(false);
+      setViewOnce(false);
       setScheduledFor("");
       setScheduleOpen(false);
       setTaskAssigneeId("");
@@ -537,7 +559,51 @@ export function ComposerBar({
                         <CheckSquare className="h-3.5 w-3.5 text-emerald-600" />
                         <span>Task</span>
                       </button>
+                      {onOpenTemplatesModal && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => onOpenTemplatesModal("templates")}
+                            className="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 shadow-2xs transition hover:bg-slate-100 dark:bg-[#2a3942] dark:text-[#d1d7db]"
+                            title="Insert Circular Notice Template"
+                            aria-label="Circular Templates"
+                          >
+                            <FileText className="h-3.5 w-3.5 text-sky-600" />
+                            <span>Templates</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onOpenTemplatesModal("forms")}
+                            className="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 shadow-2xs transition hover:bg-slate-100 dark:bg-[#2a3942] dark:text-[#d1d7db]"
+                            title="Send Leave Request, Gate Pass, or Repair Ticket"
+                            aria-label="Quick Action Forms"
+                          >
+                            <ClipboardList className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                            <span>Forms</span>
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setViewOnce((v) => !v)}
+                        className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium shadow-2xs transition ${
+                          viewOnce
+                            ? "bg-rose-600 text-white"
+                            : "bg-white text-slate-700 hover:bg-slate-100 dark:bg-[#2a3942] dark:text-[#d1d7db]"
+                        }`}
+                        title="Confidential View-Once file protection + preview watermark"
+                        aria-label="Confidential View Once"
+                      >
+                        <EyeOff className="h-3.5 w-3.5" />
+                        <span>View Once</span>
+                      </button>
                     </>
+                  )}
+                  {isVaultRoom && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-slate-900 px-2.5 py-1 text-[10.5px] font-bold text-amber-300">
+                      <Lock className="h-3 w-3" />
+                      AES-256 Vault
+                    </span>
                   )}
 
                   {canUploadFiles && (

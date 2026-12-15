@@ -13,6 +13,7 @@ export async function POST(req: Request) {
     memberIds?: string[];
     autoExpireDays?: number | null;
     announcementOnly?: boolean;
+    encrypted?: boolean;
   };
 
   const name = (body.name || "").trim();
@@ -28,6 +29,7 @@ export async function POST(req: Request) {
     memberIds: Array.isArray(body.memberIds) ? body.memberIds.map(String) : [],
     autoExpireDays: body.autoExpireDays ?? null,
     announcementOnly: Boolean(body.announcementOnly),
+    encrypted: Boolean(body.encrypted),
   });
 
   await store.addAuditLog({

@@ -1,41 +1,59 @@
-name: Build Windows EXE & Android APK
+name: Build Native Windows EXE & Android APK Apps
 
 on:
   workflow_dispatch:
   push:
+    branches:
+      - main
+    paths:
+      - "apps/**"
+      - "companion/**"
+      - "public/icon*"
+      - ".github/workflows/build-apps.yml"
     tags:
       - "v*"
 
 jobs:
-  build-windows-exe:
+  build-windows-desktop:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
 
       - name: Setup Python 3.12
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Install PyInstaller & Companion Dependencies
+      - name: Build Full Electron Windows App (.EXE Installer & Portable)
+        working-directory: apps/desktop
+        run: |
+          npm install
+          npx electron-builder --win nsis portable
+
+      - name: Build Lightweight Windows Tray Companion (.EXE)
         run: |
           python -m pip install --upgrade pip
           pip install pyinstaller -r companion/requirements.txt
-
-      - name: Build Ninety7-Connect-Tray.exe with Brand Icon
-        run: |
           pyinstaller --noconfirm --onefile --windowed `
             --name "Ninety7-Connect-Tray" `
             --icon "companion/ninety7_icon.ico" `
             --add-data "companion/ninety7_icon.ico;." `
             companion/ninety7_tray.py
 
-      - name: Upload Windows EXE Artifact
+      - name: Upload Windows EXE Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Ninety7-Connect-Windows-EXE
-          path: dist/Ninety7-Connect-Tray.exe
+          name: Ninety7-Connect-Windows
+          path: |
+            apps/desktop/dist/Ninety7-Connect-nsis.exe
+            apps/desktop/dist/Ninety7-Connect-Portable.exe
+            dist/Ninety7-Connect-Tray.exe
 
   build-android-apk:
     runs-on: ubuntu-latest
@@ -54,20 +72,17 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Prepare Capacitor Android Project & Brand Logo
+      - name: Prepare Capacitor Android Project & Adaptive Brand Logo
         working-directory: apps/mobile
         run: |
           mkdir -p www assets
           cp ../../public/icon-512.png www/icon.png
           cp resources/icon.png assets/icon.png
-          cat > www/index.html << 'EOF'
-          <!doctype html><html><head><meta charset="utf-8"><title>Ninety7 Connect</title></head><body>Loading Ninety7 Connect...</body></html>
-          EOF
           npm install
           npx cap add android
           npx --yes @capacitor/assets generate --android --iconBackgroundColor '#006854' --iconBackgroundColorDark '#0b141a' || true
 
-      - name: Compile Android Debug APK
+      - name: Compile Android APK
         working-directory: apps/mobile/android
         run: |
           chmod +x gradlew
@@ -77,31 +92,41 @@ jobs:
       - name: Upload Android APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Ninety7-Connect-Android-APK
+          name: Ninety7-Connect-Android
           path: Ninety7-Connect.apk
 
   publish-release:
-    needs: [build-windows-exe, build-android-apk]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows-desktop, build-android-apk]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Download Windows EXE
+      - name: Download Windows Installers
         uses: actions/download-artifact@v4
         with:
-          name: Ninety7-Connect-Windows-EXE
+          name: Ninety7-Connect-Windows
           path: release-assets
 
       - name: Download Android APK
         uses: actions/download-artifact@v4
         with:
-          name: Ninety7-Connect-Android-APK
+          name: Ninety7-Connect-Android
           path: release-assets
 
-      - name: Create GitHub Release
+      - name: Rename Setup EXE Cleanly
+        run: |
+          if [ -f release-assets/Ninety7-Connect-nsis.exe ]; then
+            mv release-assets/Ninety7-Connect-nsis.exe release-assets/Ninety7-Connect-Setup.exe
+          fi
+
+      - name: Publish Direct Download Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'latest-apps' }}
+          name: "Ninety7 Connect Native Apps (Windows .EXE & Android .APK)"
+          prerelease: false
           files: |
+            release-assets/Ninety7-Connect-Setup.exe
+            release-assets/Ninety7-Connect-Portable.exe
             release-assets/Ninety7-Connect-Tray.exe
             release-assets/Ninety7-Connect.apk

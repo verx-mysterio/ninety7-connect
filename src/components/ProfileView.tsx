@@ -29,12 +29,14 @@ interface ProfileViewProps {
   bootstrap: BootstrapPayload;
   darkMode: boolean;
   alertsEnabled: boolean;
+  quietHoursEnabled?: boolean;
   soundEnabled: boolean;
   wallpaper: ChatWallpaperId;
   canInstallPwa: boolean;
   showAdminConsole: boolean;
   onToggleDarkMode: () => void;
   onToggleAlerts: () => void;
+  onToggleQuietHours?: () => void;
   onToggleSound: () => void;
   onChangeWallpaper: (wp: ChatWallpaperId) => void;
   onInstallPwa: () => void;
@@ -50,12 +52,14 @@ export function ProfileView({
   bootstrap,
   darkMode,
   alertsEnabled,
+  quietHoursEnabled = false,
   soundEnabled,
   wallpaper,
   canInstallPwa,
   showAdminConsole,
   onToggleDarkMode,
   onToggleAlerts,
+  onToggleQuietHours,
   onToggleSound,
   onChangeWallpaper,
   onInstallPwa,
@@ -346,6 +350,23 @@ export function ProfileView({
                 </span>
                 <span className="text-[11px] text-slate-400">{alertsEnabled ? "On" : "Off"}</span>
               </button>
+
+              {onToggleQuietHours && (
+                <button
+                  type="button"
+                  onClick={onToggleQuietHours}
+                  className="flex w-full items-center justify-between rounded-xl border border-slate-200 px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                  title="Mute non-urgent room alerts between 9:00 PM and 7:00 AM"
+                >
+                  <span className="flex items-center gap-2">
+                    <Moon className={`h-4 w-4 ${quietHoursEnabled ? "text-amber-500" : ""}`} />
+                    School Quiet Hours (9 PM – 7 AM)
+                  </span>
+                  <span className="text-[11px] text-slate-400">
+                    {quietHoursEnabled ? "Active" : "Off"}
+                  </span>
+                </button>
+              )}
 
               <button
                 type="button"

@@ -7,6 +7,20 @@
     "cleartext": false,
     "allowNavigation": ["*.vercel.app", "*.supabase.co"]
   },
+  "plugins": {
+    "SplashScreen": {
+      "launchShowDuration": 900,
+      "backgroundColor": "#0b141a",
+      "showSpinner": false
+    },
+    "StatusBar": {
+      "backgroundColor": "#008069",
+      "style": "DARK"
+    },
+    "PushNotifications": {
+      "presentationOptions": ["badge", "sound", "alert"]
+    }
+  },
   "android": {
     "allowMixedContent": false
   }

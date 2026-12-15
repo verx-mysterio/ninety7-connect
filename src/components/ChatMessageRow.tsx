@@ -1,23 +1,27 @@
 "use client";
 
 import {
+  BellRing,
   CalendarClock,
   Check,
   CheckCheck,
   CheckCircle2,
   CheckSquare,
+  ClipboardList,
   Clock,
   Copy,
   Crown,
   Download,
-  ExternalLink,
   Eye,
+  EyeOff,
   File as FileIcon,
   FileText,
   Film,
   Flame,
   Forward,
   Image as ImageIcon,
+  KeyRound,
+  Lock,
   Pause,
   Pencil,
   Pin,
@@ -28,10 +32,12 @@ import {
   Star,
   Trash2,
   Volume2,
+  XCircle,
 } from "lucide-react";
 import { memo, useMemo, useRef, useState } from "react";
-import type { ItemWithSender, Role, TaskStatus } from "@/lib/types";
+import type { ActionFormStatus, ItemWithSender, Role, TaskStatus } from "@/lib/types";
 import { extractUrls, formatBytes } from "@/lib/utils";
+import { LinkPreviewChips } from "./LinkPreviewChips";
 
 function renderMentionText(text: string, myName: string) {
   const parts = text.split(/(@all|@[A-Za-z0-9_.\- ]{2,24})/g);
@@ -176,6 +182,11 @@ export interface ChatMessageRowProps {
   onEditItem?: (itemId: string, newText: string) => Promise<void> | void;
   onSetTask?: (itemId: string, assigneeId: string | null, status: TaskStatus) => void;
   onApproveItem?: (itemId: string) => void;
+  onDecideForm?: (itemId: string, status: Extract<ActionFormStatus, "approved" | "rejected">) => void;
+  onNudgeUnread?: (itemId: string) => Promise<void> | void;
+  decryptedText?: string | null;
+  vaultLocked?: boolean;
+  onUnlockVault?: () => void;
   onDelete: (itemId: string, mode?: "everyone" | "me") => void;
   onPreview: (item: ItemWithSender) => void;
   onCopied?: () => void;
@@ -205,6 +216,11 @@ function ChatMessageRowInner({
   onEditItem,
   onSetTask,
   onApproveItem,
+  onDecideForm,
+  onNudgeUnread,
+  decryptedText,
+  vaultLocked = false,
+  onUnlockVault,
   onDelete,
   onPreview,
   onCopied,
@@ -212,6 +228,8 @@ function ChatMessageRowInner({
   const [copied, setCopied] = useState(false);
   const [receiptsExpanded, setReceiptsExpanded] = useState(false);
   const [acksExpanded, setAcksExpanded] = useState(false);
+  const [pendingReaders, setPendingReaders] = useState<Array<{ userId: string; name: string }> | null>(null);
+  const [nudging, setNudging] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
   const [editDraft, setEditDraft] = useState(item.textContent || "");
   const [savingEdit, setSavingEdit] = useState(false);
@@ -224,16 +242,40 @@ function ChatMessageRowInner({
   const isSenderAdmin = item.senderRole === "admin";
   const fileUrl = `/api/files/${item.id}`;
   const downloadUrl = `/api/files/${item.id}?download=1`;
+  const effectiveText = decryptedText !== undefined ? decryptedText : item.textContent;
+  const viewOnceBurned = Boolean(
+    item.viewOnce && !isMine && item.viewOnceOpenedBy?.includes(currentUserId)
+  );
   const isScheduledFuture = Boolean(
     item.scheduledFor && new Date(item.scheduledFor).getTime() > Date.now()
   );
   const canEdit =
     !item.pendingOffline &&
     !item.poll &&
+    !item.isEncrypted &&
     Boolean(item.textContent) &&
     Boolean(onEditItem) &&
     (currentUserRole === "admin" ||
       (isMine && Date.now() - new Date(item.createdAt).getTime() <= 15 * 60_000));
+
+  const urls = useMemo(
+    () => (effectiveText && !vaultLocked ? extractUrls(effectiveText) : []),
+    [effectiveText, vaultLocked]
+  );
+
+  const loadPendingReaders = async () => {
+    try {
+      const res = await fetch(`/api/items/${item.id}/remind`, { cache: "no-store" });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          pending?: Array<{ userId: string; name: string }>;
+        };
+        setPendingReaders(data.pending || []);
+      }
+    } catch {
+      // Ignore
+    }
+  };
 
   const saveEdit = async () => {
     const clean = editDraft.trim();
@@ -252,11 +294,6 @@ function ChatMessageRowInner({
     if (cur === "in_progress") return "done";
     return "pending";
   };
-
-  const urls = useMemo(
-    () => (item.textContent ? extractUrls(item.textContent) : []),
-    [item.textContent]
-  );
 
   const superFire = item.reactions?.find((r) => r.reaction === "super_fire");
   const hasSuperFired = Boolean(superFire?.userIds.includes(currentUserId));
@@ -337,13 +374,13 @@ function ChatMessageRowInner({
       >
         <div className="mb-1 flex flex-wrap items-center justify-between gap-2 text-[11px]">
           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-            {selectMode && Boolean(item.storageKey) && (
+            {selectMode && !item.pendingOffline && (
               <input
                 type="checkbox"
                 checked={isSelected}
                 onChange={(e) => onToggleSelect(item.id, e.target.checked)}
                 className="h-3.5 w-3.5 accent-[#00a884]"
-                aria-label={`Select ${item.fileName || "file"}`}
+                aria-label={`Select ${item.fileName || "message"}`}
               />
             )}
             {isSenderAdmin ? (
@@ -390,6 +427,18 @@ function ChatMessageRowInner({
               <span className="inline-flex items-center gap-1 rounded-full bg-emerald-600 px-2 py-0.5 text-[9.5px] font-bold text-white shadow-2xs">
                 <ShieldCheck className="h-2.5 w-2.5" />
                 Approved{item.approvedByName ? ` · ${item.approvedByName}` : ""}
+              </span>
+            )}
+            {item.viewOnce && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-rose-600/90 px-2 py-0.5 text-[9.5px] font-bold text-white shadow-2xs">
+                <EyeOff className="h-2.5 w-2.5" />
+                Confidential · View Once
+              </span>
+            )}
+            {item.isEncrypted && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-slate-800 px-2 py-0.5 text-[9.5px] font-bold text-amber-300 shadow-2xs">
+                <Lock className="h-2.5 w-2.5" />
+                Vault E2EE
               </span>
             )}
           </div>
@@ -699,27 +748,36 @@ function ChatMessageRowInner({
               </div>
             </div>
             <div className="flex shrink-0 items-center gap-1.5">
-              {(item.itemType === "pdf" ||
-                /\.(pdf|xlsx|csv|tsv|txt|log|json)$/i.test(item.fileName || "") ||
-                Boolean(item.mimeType?.startsWith("text/")) ||
-                Boolean(item.mimeType?.includes("spreadsheetml")) ||
-                Boolean(item.mimeType?.includes("csv"))) && (
-                <button
-                  type="button"
-                  onClick={() => onPreview(item)}
-                  className="inline-flex items-center gap-1 rounded-lg bg-white/80 px-2 py-1 text-[11px] font-semibold text-slate-800 hover:bg-white dark:bg-white/10 dark:text-white"
-                >
-                  <Eye className="h-3 w-3" />
-                  View
-                </button>
+              {viewOnceBurned ? (
+                <span className="inline-flex items-center gap-1 rounded-lg bg-rose-500/15 px-2.5 py-1 text-[11px] font-semibold text-rose-700 dark:text-rose-300">
+                  <EyeOff className="h-3 w-3" />
+                  Opened · Expired
+                </span>
+              ) : (
+                <>
+                  {(item.itemType === "pdf" ||
+                    /\.(pdf|xlsx|csv|tsv|txt|log|json)$/i.test(item.fileName || "") ||
+                    Boolean(item.mimeType?.startsWith("text/")) ||
+                    Boolean(item.mimeType?.includes("spreadsheetml")) ||
+                    Boolean(item.mimeType?.includes("csv"))) && (
+                    <button
+                      type="button"
+                      onClick={() => onPreview(item)}
+                      className="inline-flex items-center gap-1 rounded-lg bg-white/80 px-2 py-1 text-[11px] font-semibold text-slate-800 hover:bg-white dark:bg-white/10 dark:text-white"
+                    >
+                      <Eye className="h-3 w-3" />
+                      View
+                    </button>
+                  )}
+                  <a
+                    href={downloadUrl}
+                    className="inline-flex items-center gap-1 rounded-lg bg-[#00a884] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#008f6f]"
+                  >
+                    <Download className="h-3 w-3" />
+                    Get
+                  </a>
+                </>
               )}
-              <a
-                href={downloadUrl}
-                className="inline-flex items-center gap-1 rounded-lg bg-[#00a884] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#008f6f]"
-              >
-                <Download className="h-3 w-3" />
-                Get
-              </a>
             </div>
           </div>
         )}
@@ -750,28 +808,82 @@ function ChatMessageRowInner({
               </button>
             </div>
           </div>
+        ) : vaultLocked ? (
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-amber-400/40 bg-amber-500/10 p-3 text-xs">
+            <div className="flex items-center gap-2 text-amber-900 dark:text-amber-200">
+              <KeyRound className="h-4 w-4 shrink-0 text-amber-500" />
+              <span>Encrypted Vault Message — Enter Room Passphrase to read</span>
+            </div>
+            {onUnlockVault && (
+              <button
+                type="button"
+                onClick={onUnlockVault}
+                className="shrink-0 rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-bold text-amber-950 hover:bg-amber-400"
+              >
+                Unlock
+              </button>
+            )}
+          </div>
+        ) : item.formType && item.formData ? (
+          <div className="my-1 space-y-2 rounded-xl border border-indigo-200/80 bg-white/85 p-3 text-xs shadow-2xs dark:border-indigo-900/50 dark:bg-black/30">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 font-extrabold text-indigo-700 dark:text-indigo-300">
+                <ClipboardList className="h-4 w-4" />
+                {item.formType === "leave"
+                  ? "Leave Application"
+                  : item.formType === "gate_pass"
+                  ? "Early-Exit Gate Pass"
+                  : "IT / Maintenance Ticket"}
+              </span>
+              <span
+                className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${
+                  item.formStatus === "approved"
+                    ? "bg-emerald-600 text-white"
+                    : item.formStatus === "rejected"
+                    ? "bg-rose-600 text-white"
+                    : "bg-amber-400/30 text-amber-900 dark:text-amber-200"
+                }`}
+              >
+                {item.formStatus || "pending"}
+                {item.formDecidedByName ? ` · ${item.formDecidedByName}` : ""}
+              </span>
+            </div>
+            <div className="space-y-1 text-[11.5px]">
+              {Object.entries(item.formData).map(([k, v]) => (
+                <div key={k} className="flex gap-1.5">
+                  <span className="font-semibold opacity-75">{k}:</span>
+                  <span className="font-medium">{v}</span>
+                </div>
+              ))}
+            </div>
+            {currentUserRole === "admin" && item.formStatus === "pending" && onDecideForm && (
+              <div className="flex items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => onDecideForm(item.id, "approved")}
+                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1 text-[11px] font-bold text-white hover:bg-emerald-500"
+                >
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  Approve
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onDecideForm(item.id, "rejected")}
+                  className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-3 py-1 text-[11px] font-bold text-white hover:bg-rose-500"
+                >
+                  <XCircle className="h-3.5 w-3.5" />
+                  Decline
+                </button>
+              </div>
+            )}
+          </div>
         ) : (
-          item.textContent && (
+          effectiveText && (
             <div>
               <p className="whitespace-pre-wrap break-words text-[13.5px] leading-relaxed">
-                {renderMentionText(item.textContent, currentUserName)}
+                {renderMentionText(effectiveText, currentUserName)}
               </p>
-              {urls.length > 0 && (
-                <div className="mt-1.5 flex flex-wrap gap-1.5">
-                  {urls.map((u) => (
-                    <a
-                      key={u}
-                      href={u}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 rounded-lg bg-black/5 px-2 py-0.5 text-[11px] font-medium text-[#027eb5] hover:underline dark:bg-black/20 dark:text-[#53bdeb]"
-                    >
-                      <ExternalLink className="h-3 w-3" />
-                      <span className="max-w-[220px] truncate">{u}</span>
-                    </a>
-                  ))}
-                </div>
-              )}
+              <LinkPreviewChips urls={urls} />
             </div>
           )
         )}
@@ -934,12 +1046,18 @@ function ChatMessageRowInner({
           </div>
 
           <div className="flex items-center gap-1.5 text-[10px] opacity-75">
-            {(seenCount > 0 || downloadedCount > 0) && (
+            {(seenCount > 0 || downloadedCount > 0 || (item.scopeType !== "personal" && (isMine || currentUserRole === "admin"))) && (
               <button
                 type="button"
-                onClick={() => setReceiptsExpanded((v) => !v)}
+                onClick={() => {
+                  const next = !receiptsExpanded;
+                  setReceiptsExpanded(next);
+                  if (next && item.scopeType !== "personal") {
+                    loadPendingReaders();
+                  }
+                }}
                 className="inline-flex items-center gap-1 rounded px-1 py-0.5 font-medium hover:bg-black/10 dark:hover:bg-white/10"
-                title="View Seen & Downloaded details"
+                title="View Seen, Downloaded & Pending Readers"
               >
                 <Eye className="h-3 w-3" />
                 {seenCount}
@@ -981,8 +1099,8 @@ function ChatMessageRowInner({
           </div>
         </div>
 
-        {receiptsExpanded && receiptsList.length > 0 && (
-          <div className="mt-1.5 rounded-lg bg-black/5 px-2.5 py-1.5 text-[10.5px] dark:bg-black/25">
+        {receiptsExpanded && (
+          <div className="mt-1.5 space-y-1 rounded-lg bg-black/5 px-2.5 py-1.5 text-[10.5px] dark:bg-black/25">
             <div>
               <span className="font-semibold">Viewed ({seenCount}):</span>{" "}
               {seenByNames.length > 0
@@ -990,11 +1108,37 @@ function ChatMessageRowInner({
                 : "No other viewers yet"}
             </div>
             {Boolean(item.storageKey) && (
-              <div className="mt-0.5">
+              <div>
                 <span className="font-semibold">Downloaded ({downloadedCount}):</span>{" "}
                 {downloadedByNames.length > 0
                   ? downloadedByNames.join(", ")
                   : "None yet"}
+              </div>
+            )}
+            {pendingReaders && pendingReaders.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-black/10 pt-1 dark:border-white/10">
+                <div className="text-rose-700 dark:text-rose-300">
+                  <span className="font-semibold">Not Read Yet ({pendingReaders.length}):</span>{" "}
+                  {pendingReaders.map((p) => p.name).join(", ")}
+                </div>
+                {(isMine || currentUserRole === "admin") && onNudgeUnread && (
+                  <button
+                    type="button"
+                    disabled={nudging}
+                    onClick={async () => {
+                      setNudging(true);
+                      try {
+                        await onNudgeUnread(item.id);
+                      } finally {
+                        setNudging(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md bg-rose-600 px-2 py-0.5 text-[10px] font-bold text-white hover:bg-rose-500 disabled:opacity-50"
+                  >
+                    <BellRing className="h-3 w-3" />
+                    {nudging ? "Pinging..." : "Nudge Unread"}
+                  </button>
+                )}
               </div>
             )}
           </div>

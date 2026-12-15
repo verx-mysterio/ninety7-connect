@@ -2,6 +2,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import { NextResponse } from "next/server";
 import { requireSession } from "@/lib/auth/guards";
+import { publishRealtime } from "@/lib/realtime/bus";
 import { getStore } from "@/lib/store";
 
 export const dynamic = "force-dynamic";
@@ -34,6 +35,24 @@ export async function GET(
 
   const { searchParams } = new URL(req.url);
   const forceDownload = searchParams.get("download") === "1";
+
+  if (item.viewOnce && item.senderUserId !== auth.session.user.id) {
+    const viewCheck = await store.markViewOnceOpened(item.id, auth.session.user.id);
+    if (!viewCheck.openedNow) {
+      return NextResponse.json(
+        { error: "This View-Once confidential file has already been opened." },
+        { status: 410 }
+      );
+    }
+    publishRealtime({
+      type: "item:burned",
+      itemId: item.id,
+      scopeType: item.scopeType,
+      scopeId: item.scopeId,
+      openedByUserId: auth.session.user.id,
+    });
+  }
+
   if (forceDownload && item.senderUserId !== auth.session.user.id) {
     await store.markItemDownloaded(item.id, auth.session.user.id);
   }

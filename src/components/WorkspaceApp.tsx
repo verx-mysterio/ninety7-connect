@@ -15,6 +15,7 @@ import {
   HardDrive,
   Hash,
   History,
+  KeyRound,
   Laptop,
   Loader2,
   Lock,
@@ -29,10 +30,12 @@ import {
   Smartphone,
   Star,
   Sun,
+  Trash2,
   UploadCloud,
   User as UserIcon,
   UserPlus,
   Users,
+  VolumeX,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -42,6 +45,12 @@ import {
   writeCachedChannel,
 } from "@/lib/chat-cache";
 import { uploadAndCreateItem } from "@/lib/client-upload";
+import {
+  loadNotifPrefs,
+  type NotifPrefs,
+  saveNotifPrefs,
+  shouldNotifyChannel,
+} from "@/lib/notif-prefs";
 import {
   enqueueOutboxItem,
   listOutboxItems,
@@ -56,6 +65,8 @@ import {
   WALLPAPER_PREF_KEY,
 } from "@/lib/sound";
 import type {
+  ActionFormStatus,
+  ActionFormType,
   BootstrapPayload,
   ItemType,
   ItemWithSender,
@@ -64,6 +75,11 @@ import type {
   TaskStatus,
 } from "@/lib/types";
 import { canonicalDmScopeId, formatBytes } from "@/lib/utils";
+import {
+  decryptTextWithPassphrase,
+  encryptTextWithPassphrase,
+  isEncryptedEnvelope,
+} from "@/lib/vault-crypto";
 import { AdminPanel } from "./AdminPanel";
 import { AppsDownloadModal } from "./AppsDownloadModal";
 import { ChannelMediaDrawer } from "./ChannelMediaDrawer";
@@ -82,6 +98,8 @@ import { ShareLinkModal } from "./ShareLinkModal";
 import { StaffDirectoryModal } from "./StaffDirectoryModal";
 import { StarredDrawer } from "./StarredDrawer";
 import { TasksModal } from "./TasksModal";
+import { TemplateFormModal } from "./TemplateFormModal";
+import { VaultPassphraseModal } from "./VaultPassphraseModal";
 
 interface WorkspaceAppProps {
   bootstrap: BootstrapPayload;
@@ -226,6 +244,12 @@ export function WorkspaceApp({
   const [tasksModalOpen, setTasksModalOpen] = useState(false);
   const [staffDirOpen, setStaffDirOpen] = useState(false);
   const [pollModalOpen, setPollModalOpen] = useState(false);
+  const [templateModalMode, setTemplateModalMode] = useState<"templates" | "forms" | null>(null);
+  const [injectedTemplateText, setInjectedTemplateText] = useState<string | null>(null);
+  const [vaultModalOpen, setVaultModalOpen] = useState(false);
+  const [vaultKeys, setVaultKeys] = useState<Record<string, string>>({});
+  const [decryptedTexts, setDecryptedTexts] = useState<Record<string, string | null>>({});
+  const [notifPrefs, setNotifPrefs] = useState<NotifPrefs>(() => loadNotifPrefs(user.id));
   const [shareItem, setShareItem] = useState<ItemWithSender | null>(null);
   const [forwardingItem, setForwardingItem] = useState<ItemWithSender | null>(null);
   const [replyingTo, setReplyingTo] = useState<ItemWithSender | null>(null);
@@ -254,6 +278,8 @@ export function WorkspaceApp({
   itemsRef.current = items;
   const unreadMapRef = useRef(unreadMap);
   unreadMapRef.current = unreadMap;
+  const notifPrefsRef = useRef(notifPrefs);
+  notifPrefsRef.current = notifPrefs;
   const notifiedIdsRef = useRef<Set<string>>(new Set());
   const fetchSeqRef = useRef(0);
 
@@ -610,16 +636,30 @@ export function WorkspaceApp({
           setUnreadMap((prev) => ({ ...prev, [k]: (prev[k] || 0) + 1 }));
         }
         if (event.item.senderDeviceId !== device.id) {
-          playNotificationChime();
-          if (alertsRef.current) {
-            const body = event.item.fileName
-              ? `Shared ${event.item.fileName}`
-              : event.item.textContent?.slice(0, 100) || "New shared item";
-            notifyDevice({
-              tag: `item-${event.item.id}`,
-              title: `${event.item.senderName} · Ninety7 Connect`,
-              body,
-            });
+          const chKey = `${event.item.scopeType}:${event.item.scopeId}`;
+          const isUrgent =
+            event.item.senderRole === "admin" ||
+            Boolean(event.item.textContent?.toLowerCase().includes("@all"));
+          if (
+            shouldNotifyChannel({
+              prefs: notifPrefsRef.current,
+              channelKey: chKey,
+              isUrgentOrAdminMention: isUrgent,
+            })
+          ) {
+            playNotificationChime();
+            if (alertsRef.current) {
+              const body = event.item.fileName
+                ? `Shared ${event.item.fileName}`
+                : event.item.isEncrypted
+                ? "Encrypted Vault message"
+                : event.item.textContent?.slice(0, 100) || "New shared item";
+              notifyDevice({
+                tag: `item-${event.item.id}`,
+                title: `${event.item.senderName} · Ninety7 Connect`,
+                body,
+              });
+            }
           }
         }
         return;
@@ -726,6 +766,56 @@ export function WorkspaceApp({
         }
         return;
       }
+      if (event.type === "item:form") {
+        const cur = channelRef.current;
+        if (event.scopeType === cur.scopeType && event.scopeId === cur.scopeId) {
+          setItems((prev) =>
+            prev.map((i) =>
+              i.id === event.itemId
+                ? {
+                    ...i,
+                    formStatus: event.formStatus,
+                    formDecidedBy: event.formDecidedBy,
+                    formDecidedByName: event.formDecidedByName,
+                  }
+                : i
+            )
+          );
+        }
+        return;
+      }
+      if (event.type === "item:burned") {
+        const cur = channelRef.current;
+        if (event.scopeType === cur.scopeType && event.scopeId === cur.scopeId) {
+          setItems((prev) =>
+            prev.map((i) =>
+              i.id === event.itemId
+                ? {
+                    ...i,
+                    viewOnceOpenedBy: Array.from(
+                      new Set([...(i.viewOnceOpenedBy || []), event.openedByUserId])
+                    ),
+                  }
+                : i
+            )
+          );
+        }
+        return;
+      }
+      if (event.type === "nudge:ping") {
+        if (event.targetUserIds.includes(user.id)) {
+          playNotificationChime();
+          showToast(`Reminder from ${event.fromUserName}: ${event.preview}`);
+          if (alertsRef.current) {
+            notifyDevice({
+              tag: `nudge-${event.itemId}`,
+              title: `Reminder from ${event.fromUserName}`,
+              body: event.preview,
+            });
+          }
+        }
+        return;
+      }
       if (event.type === "item:deleted") {
         const cur = channelRef.current;
         if (event.scopeType === cur.scopeType && event.scopeId === cur.scopeId) {
@@ -737,7 +827,7 @@ export function WorkspaceApp({
         onRefreshBootstrap().catch(() => {});
       }
     },
-    [device.id, onRefreshBootstrap, onRevoked, user.id]
+    [device.id, notifyDevice, onRefreshBootstrap, onRevoked, showToast, user.id]
   );
 
   useEffect(() => {
@@ -830,16 +920,30 @@ export function WorkspaceApp({
             ) {
               const incomingOtherDevice = incoming.filter((i) => i.senderDeviceId !== device.id);
               if (incomingOtherDevice.length > 0) {
-                playNotificationChime();
-                if (alertsRef.current) {
-                  const first = incomingOtherDevice[0];
-                  notifyDevice({
-                    tag: `item-${first.id}`,
-                    title: `${first.senderName} · Ninety7 Connect`,
-                    body: first.fileName
-                      ? `Shared ${first.fileName}`
-                      : first.textContent?.slice(0, 100) || "New shared item",
-                  });
+                const chKey = `${cur.scopeType}:${cur.scopeId}`;
+                const isUrgent =
+                  incomingOtherDevice[0].senderRole === "admin" ||
+                  Boolean(incomingOtherDevice[0].textContent?.toLowerCase().includes("@all"));
+                if (
+                  shouldNotifyChannel({
+                    prefs: notifPrefsRef.current,
+                    channelKey: chKey,
+                    isUrgentOrAdminMention: isUrgent,
+                  })
+                ) {
+                  playNotificationChime();
+                  if (alertsRef.current) {
+                    const first = incomingOtherDevice[0];
+                    notifyDevice({
+                      tag: `item-${first.id}`,
+                      title: `${first.senderName} · Ninety7 Connect`,
+                      body: first.fileName
+                        ? `Shared ${first.fileName}`
+                        : first.isEncrypted
+                        ? "Encrypted Vault message"
+                        : first.textContent?.slice(0, 100) || "New shared item",
+                    });
+                  }
                 }
               }
               setItems((prev) => {
@@ -869,7 +973,8 @@ export function WorkspaceApp({
               if (
                 count > (prevMap[k] || 0) &&
                 k !== `${cur.scopeType}:${cur.scopeId}` &&
-                alertsRef.current
+                alertsRef.current &&
+                shouldNotifyChannel({ prefs: notifPrefsRef.current, channelKey: k })
               ) {
                 playNotificationChime();
                 const roomName = k.startsWith("room:")
@@ -1284,16 +1389,34 @@ export function WorkspaceApp({
       trimmed: string,
       replyToItemId?: string,
       allowAck?: boolean,
-      opts?: { scheduledFor?: string | null; taskAssigneeId?: string | null }
+      opts?: { scheduledFor?: string | null; taskAssigneeId?: string | null; viewOnce?: boolean }
     ): Promise<boolean> => {
       if (!trimmed || sending || !canSendText) return false;
+
+      const targetRoom =
+        channel.scopeType === "room"
+          ? bootstrap.rooms.find((r) => r.id === channel.scopeId) || null
+          : null;
+      const roomPass = targetRoom?.encrypted ? vaultKeys[targetRoom.id] || "" : "";
+      if (targetRoom?.encrypted && !roomPass) {
+        setVaultModalOpen(true);
+        showToast("Enter the Vault Room passphrase before sending");
+        return false;
+      }
+
+      let outgoingText = trimmed;
+      let isEncrypted = false;
+      if (targetRoom?.encrypted && roomPass) {
+        outgoingText = await encryptTextWithPassphrase(trimmed, roomPass);
+        isEncrypted = true;
+      }
 
       const queueOffline = async () => {
         const entry: OutboxEntry = {
           localId: `outbox_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
           scopeType: channel.scopeType,
           scopeId: channel.scopeId,
-          textContent: trimmed,
+          textContent: outgoingText,
           replyToItemId: replyToItemId || null,
           allowAck: Boolean(allowAck),
           scheduledFor: opts?.scheduledFor || null,
@@ -1321,11 +1444,13 @@ export function WorkspaceApp({
           body: JSON.stringify({
             scopeType: channel.scopeType,
             scopeId: channel.scopeId,
-            textContent: trimmed,
+            textContent: outgoingText,
             replyToItemId,
             allowAck: Boolean(allowAck),
             scheduledFor: opts?.scheduledFor || undefined,
             taskAssigneeId: opts?.taskAssigneeId || undefined,
+            viewOnce: Boolean(opts?.viewOnce),
+            isEncrypted,
           }),
         });
         if (res.status === 401) {
@@ -1364,6 +1489,7 @@ export function WorkspaceApp({
       }
     },
     [
+      bootstrap.rooms,
       canSendText,
       channel.scopeId,
       channel.scopeType,
@@ -1372,12 +1498,13 @@ export function WorkspaceApp({
       scrollToBottom,
       sending,
       showToast,
+      vaultKeys,
     ]
   );
 
   const handleUploadFiles = async (
     files: File[],
-    opts?: { scheduledFor?: string | null; taskAssigneeId?: string | null }
+    opts?: { scheduledFor?: string | null; taskAssigneeId?: string | null; viewOnce?: boolean }
   ) => {
     if (files.length === 0 || !canUploadFiles) return;
     setSending(true);
@@ -1394,6 +1521,7 @@ export function WorkspaceApp({
           file,
           scheduledFor: opts?.scheduledFor,
           taskAssigneeId: opts?.taskAssigneeId,
+          viewOnce: opts?.viewOnce,
           onProgress: (pct) => setUploadProgress(pct),
         });
         setItems((prev) => (prev.some((item) => item.id === created.id) ? prev : [created, ...prev]));
@@ -1507,6 +1635,123 @@ export function WorkspaceApp({
     },
     [showToast]
   );
+
+  const handleNudgeUnread = useCallback(
+    async (itemId: string) => {
+      const res = await fetch(`/api/items/${itemId}/remind`, { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        const n = Number(data.notifiedCount || 0);
+        showToast(
+          n > 0 ? `Nudged ${n} unread staff member(s)` : "Everyone has already read this!"
+        );
+      } else {
+        setErrorBanner(data.error || "Could not send reminder");
+      }
+    },
+    [showToast]
+  );
+
+  const handleDecideForm = useCallback(
+    async (itemId: string, status: Extract<ActionFormStatus, "approved" | "rejected">) => {
+      const res = await fetch(`/api/items/${itemId}/form`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { item: ItemWithSender };
+        setItems((prev) => prev.map((i) => (i.id === itemId ? data.item : i)));
+        showToast(`Request marked ${status}`);
+      } else {
+        const err = await res.json().catch(() => ({}));
+        setErrorBanner(err.error || "Could not update request");
+      }
+    },
+    [showToast]
+  );
+
+  const handleSubmitForm = useCallback(
+    async (params: {
+      formType: ActionFormType;
+      summaryText: string;
+      formData: Record<string, string>;
+    }): Promise<boolean> => {
+      const res = await fetch("/api/items", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          scopeType: channel.scopeType,
+          scopeId: channel.scopeId,
+          textContent: params.summaryText,
+          formType: params.formType,
+          formData: params.formData,
+        }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { item: ItemWithSender };
+        setItems((prev) => (prev.some((i) => i.id === data.item.id) ? prev : [data.item, ...prev]));
+        showToast("Request form submitted");
+        scrollToBottom(true);
+        return true;
+      }
+      const err = await res.json().catch(() => ({}));
+      setErrorBanner(err.error || "Could not submit form");
+      return false;
+    },
+    [channel.scopeId, channel.scopeType, scrollToBottom, showToast]
+  );
+
+  const handleBatchStar = async () => {
+    for (const id of selectedIds) {
+      await fetch(`/api/items/${id}/star`, { method: "POST" }).catch(() => {});
+    }
+    showToast(`Toggled Star on ${selectedIds.length} item(s)`);
+    setSelectMode(false);
+    setSelectedIds([]);
+  };
+
+  const handleBatchDelete = async () => {
+    if (!window.confirm(`Hide/remove ${selectedIds.length} selected item(s) from your view?`)) {
+      return;
+    }
+    for (const id of selectedIds) {
+      await fetch(`/api/items/${id}?mode=me`, { method: "DELETE" }).catch(() => {});
+    }
+    const delSet = new Set(selectedIds);
+    setItems((prev) => prev.filter((i) => !delSet.has(i.id)));
+    showToast(`Removed ${selectedIds.length} item(s)`);
+    setSelectMode(false);
+    setSelectedIds([]);
+  };
+
+  useEffect(() => {
+    const pass = channel.scopeType === "room" ? vaultKeys[channel.scopeId] || "" : "";
+    const encryptedItems = items.filter(
+      (i) => i.isEncrypted && i.textContent && isEncryptedEnvelope(i.textContent)
+    );
+    if (encryptedItems.length === 0) return;
+    if (!pass) {
+      const reset: Record<string, string | null> = {};
+      for (const it of encryptedItems) reset[it.id] = null;
+      setDecryptedTexts(reset);
+      return;
+    }
+    let cancelled = false;
+    Promise.all(
+      encryptedItems.map(async (it) => [
+        it.id,
+        await decryptTextWithPassphrase(it.textContent!, pass),
+      ] as const)
+    ).then((entries) => {
+      if (!cancelled) {
+        setDecryptedTexts(Object.fromEntries(entries));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [items, channel.scopeType, channel.scopeId, vaultKeys]);
 
   const handleTogglePin = useCallback(
     async (itemId: string) => {
@@ -1944,6 +2189,52 @@ export function WorkspaceApp({
             >
               <Search className="h-4 w-4" />
             </button>
+            {channel.scopeType === "room" && activeRoom?.encrypted && (
+              <button
+                type="button"
+                onClick={() => setVaultModalOpen(true)}
+                className={`inline-flex items-center gap-1 rounded-xl px-2.5 py-1.5 text-xs font-bold transition ${
+                  vaultKeys[activeRoom.id]
+                    ? "bg-emerald-600 text-white"
+                    : "bg-amber-500 text-amber-950"
+                }`}
+                title="Enter / change Room AES-256 Vault passphrase"
+              >
+                <KeyRound className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">
+                  {vaultKeys[activeRoom.id] ? "Unlocked" : "Unlock Vault"}
+                </span>
+              </button>
+            )}
+            {channel.scopeType !== "personal" && (
+              <button
+                type="button"
+                onClick={() => {
+                  const key = `${channel.scopeType}:${channel.scopeId}`;
+                  const isMuted = notifPrefs.mutedChannelKeys.includes(key);
+                  const next: NotifPrefs = {
+                    ...notifPrefs,
+                    mutedChannelKeys: isMuted
+                      ? notifPrefs.mutedChannelKeys.filter((k) => k !== key)
+                      : [...notifPrefs.mutedChannelKeys, key],
+                  };
+                  setNotifPrefs(next);
+                  saveNotifPrefs(user.id, next);
+                  showToast(isMuted ? "Channel alerts unmuted" : "Channel muted");
+                }}
+                className="rounded-full p-2 text-slate-600 transition hover:bg-black/5 dark:text-[#aebac1] dark:hover:bg-white/10"
+                title="Mute / Unmute this channel"
+                aria-label="Mute channel"
+              >
+                <VolumeX
+                  className={`h-4 w-4 ${
+                    notifPrefs.mutedChannelKeys.includes(`${channel.scopeType}:${channel.scopeId}`)
+                      ? "text-rose-500"
+                      : ""
+                  }`}
+                />
+              </button>
+            )}
             <button
               type="button"
               onClick={toggleAlerts}
@@ -2082,9 +2373,18 @@ export function WorkspaceApp({
         {selectMode && (
           <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs dark:border-emerald-900/60 dark:bg-emerald-950/50">
             <span className="font-semibold text-emerald-900 dark:text-emerald-200">
-              {selectedIds.length} file(s) selected for ZIP
+              {selectedIds.length} selected
             </span>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={selectedIds.length === 0}
+                onClick={handleBatchStar}
+                className="inline-flex items-center gap-1 rounded-lg bg-amber-500 px-2.5 py-1 font-semibold text-amber-950 hover:bg-amber-400 disabled:opacity-50"
+              >
+                <Star className="h-3.5 w-3.5" />
+                Star
+              </button>
               <button
                 type="button"
                 disabled={selectedIds.length === 0 || zipping}
@@ -2093,6 +2393,15 @@ export function WorkspaceApp({
               >
                 <FileArchive className="h-3.5 w-3.5" />
                 {zipping ? "Building ZIP..." : "Download ZIP"}
+              </button>
+              <button
+                type="button"
+                disabled={selectedIds.length === 0}
+                onClick={handleBatchDelete}
+                className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1 font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Hide Selected
               </button>
               <button
                 type="button"
@@ -2309,6 +2618,15 @@ export function WorkspaceApp({
                     onEditItem={handleEditItem}
                     onSetTask={handleSetTask}
                     onApproveItem={handleApproveItem}
+                    onDecideForm={handleDecideForm}
+                    onNudgeUnread={handleNudgeUnread}
+                    decryptedText={
+                      item.isEncrypted ? decryptedTexts[item.id] ?? null : undefined
+                    }
+                    vaultLocked={Boolean(
+                      item.isEncrypted && !decryptedTexts[item.id]
+                    )}
+                    onUnlockVault={() => setVaultModalOpen(true)}
                     onDelete={handleDeleteItem}
                     onPreview={setPreviewItem}
                     onCopied={handleCopiedToast}
@@ -2341,6 +2659,10 @@ export function WorkspaceApp({
         onUploadFiles={handleUploadFiles}
         onOpenScanModal={() => setScanModalOpen(true)}
         onOpenPollModal={() => setPollModalOpen(true)}
+        onOpenTemplatesModal={(m) => setTemplateModalMode(m)}
+        injectedTemplateText={injectedTemplateText}
+        onClearInjectedTemplate={() => setInjectedTemplateText(null)}
+        isVaultRoom={Boolean(activeRoom?.encrypted)}
         onTyping={handleTyping}
         onError={setErrorBanner}
       />
@@ -2735,12 +3057,19 @@ export function WorkspaceApp({
           bootstrap={bootstrap}
           darkMode={darkMode}
           alertsEnabled={alertsEnabled}
+          quietHoursEnabled={notifPrefs.quietHoursEnabled}
           soundEnabled={soundEnabled}
           wallpaper={wallpaper}
           canInstallPwa={Boolean(installPrompt)}
           showAdminConsole={showAdminConsole}
           onToggleDarkMode={toggleDarkMode}
           onToggleAlerts={toggleAlerts}
+          onToggleQuietHours={() => {
+            const next = { ...notifPrefs, quietHoursEnabled: !notifPrefs.quietHoursEnabled };
+            setNotifPrefs(next);
+            saveNotifPrefs(user.id, next);
+            showToast(next.quietHoursEnabled ? "Quiet Hours (9 PM – 7 AM) active" : "Quiet Hours disabled");
+          }}
           onToggleSound={() => {
             const next = !soundEnabled;
             setSoundEnabled(next);
@@ -2805,12 +3134,31 @@ export function WorkspaceApp({
       <PreviewModal
         item={previewItem}
         currentUserRole={user.role}
+        viewerName={user.name}
         onItemUpdated={(updated) => {
           setPreviewItem(updated);
           setItems((prev) => prev.map((i) => (i.id === updated.id ? updated : i)));
           showToast("Official approval stamped ✓");
         }}
         onClose={() => setPreviewItem(null)}
+      />
+      <TemplateFormModal
+        open={templateModalMode !== null}
+        initialMode={templateModalMode || "templates"}
+        onClose={() => setTemplateModalMode(null)}
+        onApplyTemplateText={(txt) => setInjectedTemplateText(txt)}
+        onSubmitForm={handleSubmitForm}
+      />
+      <VaultPassphraseModal
+        open={vaultModalOpen}
+        roomTitle={channel.title}
+        currentPassphrase={channel.scopeType === "room" ? vaultKeys[channel.scopeId] || "" : ""}
+        onClose={() => setVaultModalOpen(false)}
+        onSavePassphrase={(pass) => {
+          if (channel.scopeType !== "room") return;
+          setVaultKeys((prev) => ({ ...prev, [channel.scopeId]: pass }));
+          showToast(pass ? "Vault unlocked for this session" : "Vault locked");
+        }}
       />
       <TasksModal
         open={tasksModalOpen}

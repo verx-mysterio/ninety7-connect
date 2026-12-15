@@ -111,6 +111,9 @@ export function AdminPanel({
   const [roomDesc, setRoomDesc] = useState("");
   const [roomExpireDays, setRoomExpireDays] = useState<string>("");
   const [roomAnnouncementOnly, setRoomAnnouncementOnly] = useState(false);
+  const [roomEncrypted, setRoomEncrypted] = useState(false);
+  const [archiveMonth, setArchiveMonth] = useState("");
+  const [pruneDays, setPruneDays] = useState(60);
   const [editingRoomId, setEditingRoomId] = useState<string | null>(null);
   const [editingRoomMembers, setEditingRoomMembers] = useState<string[]>([]);
 
@@ -255,6 +258,7 @@ export function AdminPanel({
         memberIds: activeStaff.map((s) => s.id),
         autoExpireDays,
         announcementOnly: roomAnnouncementOnly,
+        encrypted: roomEncrypted,
       }),
     });
     if (res.ok) {
@@ -262,7 +266,21 @@ export function AdminPanel({
       setRoomDesc("");
       setRoomExpireDays("");
       setRoomAnnouncementOnly(false);
+      setRoomEncrypted(false);
       onNotify?.("Office room created");
+      await loadOverview();
+      onWorkspaceChanged();
+    }
+  };
+
+  const handleToggleRoomEncrypted = async (roomId: string, nextVal: boolean) => {
+    const res = await fetch(`/api/admin/rooms/${roomId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ encrypted: nextVal }),
+    });
+    if (res.ok) {
+      onNotify?.(nextVal ? "AES-256 Vault encryption enabled for room" : "Vault encryption disabled");
       await loadOverview();
       onWorkspaceChanged();
     }
@@ -298,13 +316,33 @@ export function AdminPanel({
     }
   };
 
-  const handleRunCleanup = async () => {
+  const handleRunCleanup = async (action: "auto_expire" | "prune_old" = "auto_expire") => {
+    if (
+      action === "prune_old" &&
+      !window.confirm(
+        `Delete unpinned, non-starred messages & files older than ${pruneDays} days?`
+      )
+    ) {
+      return;
+    }
     setCleaningUp(true);
     try {
-      const res = await fetch("/api/admin/cleanup", { method: "POST" });
+      const res = await fetch("/api/admin/cleanup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(
+          action === "prune_old"
+            ? { action: "prune_old", olderThanDays: pruneDays }
+            : { action: "auto_expire" }
+        ),
+      });
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
-        onNotify?.(`Cleanup complete · removed ${data.removedCount ?? 0} expired item(s)`);
+        onNotify?.(
+          `Cleanup complete · removed ${data.removedCount ?? 0} item(s)${
+            data.freedBytes ? ` (${formatBytes(data.freedBytes)})` : ""
+          }`
+        );
         await loadOverview();
         onWorkspaceChanged();
       }
@@ -970,6 +1008,15 @@ export function AdminPanel({
                   />
                   <span>Admin-Only</span>
                 </label>
+                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={roomEncrypted}
+                    onChange={(e) => setRoomEncrypted(e.target.checked)}
+                    className="accent-amber-500"
+                  />
+                  <span>Vault E2EE</span>
+                </label>
                 <button
                   type="submit"
                   className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
@@ -1032,6 +1079,19 @@ export function AdminPanel({
                           >
                             <Megaphone className="h-3 w-3" />
                             {room.announcementOnly ? "Announce Only" : "Open Chat"}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleToggleRoomEncrypted(room.id, !room.encrypted)}
+                            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold ${
+                              room.encrypted
+                                ? "border-amber-400 bg-slate-900 text-amber-300"
+                                : "border-slate-200 bg-white text-slate-600 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300"
+                            }`}
+                            title="Require browser AES-256-GCM passphrase inside this room"
+                          >
+                            <Lock className="h-3 w-3" />
+                            {room.encrypted ? "Vault Locked" : "Standard"}
                           </button>
                           <a
                             href={`/api/admin/rooms/${room.id}/export`}
@@ -1378,15 +1438,66 @@ export function AdminPanel({
                       Pinned circulars are protected from room auto-expiry. Clean up heavy files to keep free storage healthy.
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    disabled={cleaningUp}
-                    onClick={handleRunCleanup}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#00a884] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#008f6f] disabled:opacity-50"
-                  >
-                    <Sparkles className="h-3.5 w-3.5" />
-                    {cleaningUp ? "Running..." : "Run Auto-Expire Cleanup"}
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={cleaningUp}
+                      onClick={() => handleRunCleanup("auto_expire")}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-[#00a884] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#008f6f] disabled:opacity-50"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" />
+                      {cleaningUp ? "Running..." : "Run Auto-Expire Cleanup"}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Term Archive & Smart Prune Bar */}
+                <div className="mt-4 grid gap-3 rounded-xl border border-slate-200 bg-white p-3.5 sm:grid-cols-2 dark:border-slate-700 dark:bg-slate-900">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <FileArchive className="h-4 w-4 text-[#00a884]" />
+                    <span className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                      Term ZIP Backup:
+                    </span>
+                    <input
+                      type="month"
+                      value={archiveMonth}
+                      onChange={(e) => setArchiveMonth(e.target.value)}
+                      className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                      title="Optional month filter (leave blank for all months)"
+                    />
+                    <a
+                      href={`/api/admin/archive${
+                        archiveMonth ? `?month=${encodeURIComponent(archiveMonth)}` : ""
+                      }`}
+                      className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-indigo-700"
+                    >
+                      Download ZIP
+                    </a>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Trash2 className="h-4 w-4 text-rose-500" />
+                    <span className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                      Prune Older Than:
+                    </span>
+                    <select
+                      value={pruneDays}
+                      onChange={(e) => setPruneDays(Number(e.target.value))}
+                      className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                    >
+                      <option value={30}>30 Days</option>
+                      <option value={60}>60 Days</option>
+                      <option value={90}>90 Days</option>
+                    </select>
+                    <button
+                      type="button"
+                      disabled={cleaningUp}
+                      onClick={() => handleRunCleanup("prune_old")}
+                      className="rounded-lg bg-rose-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
+                    >
+                      Clean Old
+                    </button>
+                  </div>
                 </div>
 
                 <div className="mt-4 space-y-2">

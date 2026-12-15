@@ -3,6 +3,8 @@ import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import type { PermissionKey } from "@/lib/permissions";
 import { ALL_PERMISSION_KEYS, normalizePermissions } from "@/lib/permissions";
 import type {
+  ActionFormStatus,
+  ActionFormType,
   AuditLogEntry,
   CustomRole,
   Device,
@@ -158,6 +160,7 @@ export class SupabaseStore implements DataStore {
           ? null
           : Number(row.auto_expire_days),
       announcementOnly: Boolean(row.announcement_only),
+      encrypted: Boolean(row.encrypted),
       createdBy: String(row.created_by),
       createdAt: String(row.created_at),
     };
@@ -811,6 +814,7 @@ export class SupabaseStore implements DataStore {
     memberIds?: string[];
     autoExpireDays?: number | null;
     announcementOnly?: boolean;
+    encrypted?: boolean;
   }): Promise<Room> {
     const now = new Date().toISOString();
     const id = crypto.randomUUID();
@@ -826,6 +830,7 @@ export class SupabaseStore implements DataStore {
     const autoExpireDays =
       params.autoExpireDays && params.autoExpireDays > 0 ? Math.floor(params.autoExpireDays) : null;
     const announcementOnly = Boolean(params.announcementOnly);
+    const encrypted = Boolean(params.encrypted);
 
     const baseRoom = {
       id,
@@ -841,11 +846,13 @@ export class SupabaseStore implements DataStore {
       ...baseRoom,
       ...(autoExpireDays ? { auto_expire_days: autoExpireDays } : {}),
       ...(announcementOnly ? { announcement_only: true } : {}),
+      ...(encrypted ? { encrypted: true } : {}),
     });
     if (
       error &&
       (String(error.message || "").includes("auto_expire_days") ||
-        String(error.message || "").includes("announcement_only"))
+        String(error.message || "").includes("announcement_only") ||
+        String(error.message || "").includes("encrypted"))
     ) {
       const retry = await this.client.from("rooms").insert(baseRoom);
       error = retry.error;
@@ -865,6 +872,7 @@ export class SupabaseStore implements DataStore {
       isDefault: false,
       autoExpireDays,
       announcementOnly,
+      encrypted,
       createdBy: params.createdBy,
       createdAt: now,
     };
@@ -883,6 +891,14 @@ export class SupabaseStore implements DataStore {
     await this.client
       .from("rooms")
       .update({ announcement_only: announcementOnly })
+      .eq("id", roomId)
+      .then(undefined, () => {});
+  }
+
+  async setRoomEncrypted(roomId: string, encrypted: boolean): Promise<void> {
+    await this.client
+      .from("rooms")
+      .update({ encrypted })
       .eq("id", roomId)
       .then(undefined, () => {});
   }
@@ -1497,6 +1513,22 @@ export class SupabaseStore implements DataStore {
         ? userNamesMap?.get(String(r.approved_by)) || null
         : null,
       approvedAt: r.approved_at ? String(r.approved_at) : null,
+      extractedText: r.extracted_text ? String(r.extracted_text) : null,
+      viewOnce: Boolean(r.view_once),
+      viewOnceOpenedBy: Array.isArray(r.view_once_opened_by)
+        ? r.view_once_opened_by.map(String)
+        : [],
+      formType: (r.form_type as ActionFormType | null) || null,
+      formStatus: (r.form_status as ActionFormStatus | null) || null,
+      formData:
+        r.form_data && typeof r.form_data === "object"
+          ? (r.form_data as Record<string, string>)
+          : null,
+      formDecidedBy: r.form_decided_by ? String(r.form_decided_by) : null,
+      formDecidedByName: r.form_decided_by
+        ? userNamesMap?.get(String(r.form_decided_by)) || null
+        : null,
+      isEncrypted: Boolean(r.is_encrypted),
       createdAt: String(r.created_at),
       senderName: String(sender.name || "Staff"),
       senderTitle: String(sender.title || "Office Staff"),
@@ -1544,6 +1576,7 @@ export class SupabaseStore implements DataStore {
     const extraUserIds = visibleRows.flatMap((r) => [
       r.task_assignee_id ? String(r.task_assignee_id) : "",
       r.approved_by ? String(r.approved_by) : "",
+      r.form_decided_by ? String(r.form_decided_by) : "",
     ]);
 
     const [
@@ -1620,12 +1653,33 @@ export class SupabaseStore implements DataStore {
         q = q.eq("item_type", params.itemType);
       }
       if (safePattern) {
-        q = q.or(`text_content.ilike.%${safePattern}%,file_name.ilike.%${safePattern}%`);
+        q = q.or(
+          `text_content.ilike.%${safePattern}%,file_name.ilike.%${safePattern}%,extracted_text.ilike.%${safePattern}%`
+        );
       }
       return q;
     };
 
     let { data, error } = await runQuery(true);
+    if (error && String(error.message || "").includes("extracted_text")) {
+      const retryNoExtract = async (withCustomRole: boolean) => {
+        let q = this.client
+          .from("items")
+          .select(buildSelect(withCustomRole))
+          .eq("scope_type", params.scopeType)
+          .eq("scope_id", params.scopeId)
+          .order("created_at", { ascending: false })
+          .limit(Math.min(Math.max(params.limit || 50, 1), 300));
+        if (params.before) q = q.lt("created_at", params.before);
+        if (params.since) q = q.gt("created_at", params.since);
+        if (params.itemType && params.itemType !== "all") q = q.eq("item_type", params.itemType);
+        if (safePattern) q = q.or(`text_content.ilike.%${safePattern}%,file_name.ilike.%${safePattern}%`);
+        return q;
+      };
+      const retry = await retryNoExtract(true);
+      data = retry.data;
+      error = retry.error;
+    }
     if (error && String(error.message || "").includes("custom_role_id")) {
       const retry = await runQuery(false);
       data = retry.data;
@@ -1704,6 +1758,11 @@ export class SupabaseStore implements DataStore {
         ? { task_status: params.taskStatus || "pending" }
         : {}),
       ...(params.taskDueAt ? { task_due_at: params.taskDueAt } : {}),
+      ...(params.extractedText ? { extracted_text: params.extractedText } : {}),
+      ...(params.viewOnce ? { view_once: true, view_once_opened_by: [] } : {}),
+      ...(params.formType ? { form_type: params.formType, form_status: "pending" } : {}),
+      ...(params.formData ? { form_data: params.formData } : {}),
+      ...(params.isEncrypted ? { is_encrypted: true } : {}),
     });
 
     if (
@@ -1716,7 +1775,11 @@ export class SupabaseStore implements DataStore {
         String(error.message || "").includes("scheduled_for") ||
         String(error.message || "").includes("task_assignee_id") ||
         String(error.message || "").includes("task_status") ||
-        String(error.message || "").includes("task_due_at"))
+        String(error.message || "").includes("task_due_at") ||
+        String(error.message || "").includes("extracted_text") ||
+        String(error.message || "").includes("view_once") ||
+        String(error.message || "").includes("form_type") ||
+        String(error.message || "").includes("is_encrypted"))
     ) {
       const retry = await this.client.from("items").insert(baseInsert);
       error = retry.error;
@@ -2081,6 +2144,128 @@ export class SupabaseStore implements DataStore {
     return removed;
   }
 
+  async listPendingReaders(
+    itemId: string
+  ): Promise<Array<{ userId: string; name: string; title: string }>> {
+    const item = await this.getItemById(itemId);
+    if (!item || item.scopeType === "personal") return [];
+
+    let candidates: Array<{ userId: string; name: string; title: string }> = [];
+    if (item.scopeType === "dm") {
+      const peerIds = item.scopeId.split("__").filter((u) => u && u !== item.senderUserId);
+      if (peerIds.length > 0) {
+        const { data } = await this.client
+          .from("users")
+          .select("id, name, title")
+          .eq("status", "active")
+          .in("id", peerIds);
+        candidates = (data || []).map((u) => ({
+          userId: String(u.id),
+          name: String(u.name),
+          title: String(u.title || "Staff"),
+        }));
+      }
+    } else {
+      const [staffList, memRes] = await Promise.all([
+        this.listActiveStaff(),
+        this.client.from("room_members").select("user_id").eq("room_id", item.scopeId),
+      ]);
+      const memIds = new Set((memRes.data || []).map((m) => String(m.user_id)));
+      candidates = staffList
+        .filter((s) => s.id !== item.senderUserId && (s.role === "admin" || memIds.has(s.id)))
+        .map((s) => ({ userId: s.id, name: s.name, title: s.title }));
+    }
+
+    const doneIds = new Set(item.receipts.map((r) => r.userId));
+    if (item.allowAck) {
+      const ackSet = new Set(item.acks.map((a) => a.userId));
+      return candidates.filter((c) => !ackSet.has(c.userId));
+    }
+    return candidates.filter((c) => !doneIds.has(c.userId));
+  }
+
+  async markViewOnceOpened(
+    itemId: string,
+    userId: string
+  ): Promise<{ openedNow: boolean; item: ItemWithSender | null }> {
+    const existing = await this.getItemById(itemId);
+    if (!existing) return { openedNow: false, item: null };
+    if (!existing.viewOnce || existing.senderUserId === userId) {
+      return { openedNow: true, item: existing };
+    }
+    const opened = existing.viewOnceOpenedBy || [];
+    if (opened.includes(userId)) {
+      return { openedNow: false, item: existing };
+    }
+    const nextOpened = [...opened, userId];
+    await this.client
+      .from("items")
+      .update({ view_once_opened_by: nextOpened })
+      .eq("id", itemId)
+      .then(undefined, () => {});
+    const updated = await this.getItemById(itemId);
+    return { openedNow: true, item: updated };
+  }
+
+  async setItemFormDecision(params: {
+    itemId: string;
+    formStatus: Extract<ActionFormStatus, "approved" | "rejected">;
+    decidedBy: string;
+  }): Promise<ItemWithSender | null> {
+    const { error } = await this.client
+      .from("items")
+      .update({ form_status: params.formStatus, form_decided_by: params.decidedBy })
+      .eq("id", params.itemId);
+    if (error) throw error;
+    return this.getItemById(params.itemId);
+  }
+
+  async pruneOldItems(params: {
+    olderThanDays: number;
+    roomId?: string | null;
+  }): Promise<{ deletedCount: number; freedBytes: number }> {
+    const cutoff = new Date(
+      Date.now() - Math.max(1, params.olderThanDays) * 86_400_000
+    ).toISOString();
+    let q = this.client
+      .from("items")
+      .select("id, storage_key, file_size")
+      .is("pinned_at", null)
+      .lt("created_at", cutoff)
+      .limit(400);
+    if (params.roomId) {
+      q = q.eq("scope_type", "room").eq("scope_id", params.roomId);
+    }
+    const { data: candidates } = await q;
+    const rows = candidates || [];
+    if (rows.length === 0) return { deletedCount: 0, freedBytes: 0 };
+
+    const ids = rows.map((r) => String(r.id));
+    const { data: starredRows } = await this.client
+      .from("item_stars")
+      .select("item_id")
+      .in("item_id", ids);
+    const starredSet = new Set((starredRows || []).map((s) => String(s.item_id)));
+
+    let deletedCount = 0;
+    let freedBytes = 0;
+    for (const r of rows) {
+      const id = String(r.id);
+      if (starredSet.has(id)) continue;
+      await this.client.from("items").delete().eq("id", id);
+      deletedCount++;
+      freedBytes += Number(r.file_size || 0);
+      if (r.storage_key) {
+        const refs = await this.countStorageKeyRefs(String(r.storage_key));
+        if (refs === 0) {
+          await this.deleteStoredFile(String(r.storage_key));
+        }
+      }
+    }
+    this.invalidateStorageCache();
+    return { deletedCount, freedBytes };
+  }
+
   async savePushSubscription(params: {
     userId: string;
     deviceId: string;
@@ -2404,7 +2589,7 @@ export class SupabaseStore implements DataStore {
       .replace(/^%+|%+$/g, "");
     if (!safePattern || scopeIds.length === 0) return [];
 
-    const runSearch = async (withCustomRole: boolean) =>
+    const runSearch = async (withCustomRole: boolean, withExtractedText: boolean) =>
       this.client
         .from("items")
         .select(
@@ -2413,13 +2598,22 @@ export class SupabaseStore implements DataStore {
             : "*, sender:users!sender_user_id(name, title, role), device:devices!sender_device_id(label)"
         )
         .in("scope_id", scopeIds)
-        .or(`text_content.ilike.%${safePattern}%,file_name.ilike.%${safePattern}%`)
+        .or(
+          withExtractedText
+            ? `text_content.ilike.%${safePattern}%,file_name.ilike.%${safePattern}%,extracted_text.ilike.%${safePattern}%`
+            : `text_content.ilike.%${safePattern}%,file_name.ilike.%${safePattern}%`
+        )
         .order("created_at", { ascending: false })
         .limit(Math.min(Math.max(params.limit || 40, 1), 100));
 
-    let { data, error } = await runSearch(true);
+    let { data, error } = await runSearch(true, true);
+    if (error && String(error.message || "").includes("extracted_text")) {
+      const retry = await runSearch(true, false);
+      data = retry.data;
+      error = retry.error;
+    }
     if (error && String(error.message || "").includes("custom_role_id")) {
-      const retry = await runSearch(false);
+      const retry = await runSearch(false, false);
       data = retry.data;
       error = retry.error;
     }

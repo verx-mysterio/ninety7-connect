@@ -2,7 +2,7 @@
   "name": "ninety7-connect-mobile",
   "version": "1.0.0",
   "private": true,
-  "description": "Standalone Capacitor wrapper to package Ninety7 Connect into a native Android (.apk/.aab) or iOS app.",
+  "description": "Native Android application for Ninety7 Connect built with Capacitor.",
   "scripts": {
     "cap:sync": "npx cap sync",
     "cap:android": "npx cap open android",
@@ -11,7 +11,13 @@
   "dependencies": {
     "@capacitor/android": "^7.0.0",
     "@capacitor/app": "^7.0.0",
-    "@capacitor/core": "^7.0.0"
+    "@capacitor/clipboard": "^7.0.0",
+    "@capacitor/core": "^7.0.0",
+    "@capacitor/haptics": "^7.0.0",
+    "@capacitor/push-notifications": "^7.0.0",
+    "@capacitor/share": "^7.0.0",
+    "@capacitor/splash-screen": "^7.0.0",
+    "@capacitor/status-bar": "^7.0.0"
   },
   "devDependencies": {
     "@capacitor/cli": "^7.0.0"

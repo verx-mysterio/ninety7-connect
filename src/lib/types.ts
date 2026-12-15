@@ -6,6 +6,8 @@ export type ScopeType = "personal" | "room" | "dm";
 export type ItemType = "text" | "image" | "video" | "audio" | "pdf" | "file";
 export type InviteKind = "join_user" | "link_device";
 export type TaskStatus = "pending" | "in_progress" | "done";
+export type ActionFormType = "leave" | "repair" | "gate_pass";
+export type ActionFormStatus = "pending" | "approved" | "rejected";
 
 export interface CustomRole {
   id: string;
@@ -55,6 +57,7 @@ export interface Room {
   isDefault: boolean;
   autoExpireDays: number | null;
   announcementOnly?: boolean;
+  encrypted?: boolean;
   createdBy: string;
   createdAt: string;
 }
@@ -151,6 +154,14 @@ export interface Item {
   taskDueAt?: string | null;
   approvedBy?: string | null;
   approvedAt?: string | null;
+  extractedText?: string | null;
+  viewOnce?: boolean;
+  viewOnceOpenedBy?: string[];
+  formType?: ActionFormType | null;
+  formStatus?: ActionFormStatus | null;
+  formData?: Record<string, string> | null;
+  formDecidedBy?: string | null;
+  isEncrypted?: boolean;
   createdAt: string;
 }
 
@@ -167,6 +178,7 @@ export interface ItemWithSender extends Item {
   starredByMe?: boolean;
   taskAssigneeName?: string | null;
   approvedByName?: string | null;
+  formDecidedByName?: string | null;
   pendingOffline?: boolean;
 }
 
@@ -295,6 +307,31 @@ export type RealtimeEvent =
       approvedBy: string;
       approvedByName: string;
       approvedAt: string;
+    }
+  | {
+      type: "item:form";
+      itemId: string;
+      scopeType: ScopeType;
+      scopeId: string;
+      formStatus: ActionFormStatus;
+      formDecidedBy: string;
+      formDecidedByName: string;
+    }
+  | {
+      type: "item:burned";
+      itemId: string;
+      scopeType: ScopeType;
+      scopeId: string;
+      openedByUserId: string;
+    }
+  | {
+      type: "nudge:ping";
+      itemId: string;
+      scopeType: ScopeType;
+      scopeId: string;
+      fromUserName: string;
+      targetUserIds: string[];
+      preview: string;
     }
   | { type: "item:deleted"; itemId: string; scopeType: ScopeType; scopeId: string }
   | { type: "device:revoked"; deviceId: string; userId: string }

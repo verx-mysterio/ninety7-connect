@@ -6,6 +6,8 @@ import { DatabaseSync } from "node:sqlite";
 import type { PermissionKey } from "@/lib/permissions";
 import { ALL_PERMISSION_KEYS, normalizePermissions } from "@/lib/permissions";
 import type {
+  ActionFormStatus,
+  ActionFormType,
   AuditLogEntry,
   CustomRole,
   Device,
@@ -269,6 +271,7 @@ export class LocalStore implements DataStore {
     this.ensureColumn("users", "pin_hash", "text");
     this.ensureColumn("rooms", "auto_expire_days", "integer");
     this.ensureColumn("rooms", "announcement_only", "integer not null default 0");
+    this.ensureColumn("rooms", "encrypted", "integer not null default 0");
     this.ensureColumn("invites", "custom_role_id", "text references custom_roles(id) on delete set null");
     this.ensureColumn("items", "pinned_at", "text");
     this.ensureColumn("items", "pinned_by", "text");
@@ -284,6 +287,14 @@ export class LocalStore implements DataStore {
     this.ensureColumn("items", "task_due_at", "text");
     this.ensureColumn("items", "approved_by", "text");
     this.ensureColumn("items", "approved_at", "text");
+    this.ensureColumn("items", "extracted_text", "text");
+    this.ensureColumn("items", "view_once", "integer not null default 0");
+    this.ensureColumn("items", "view_once_opened_by", "text not null default '[]'");
+    this.ensureColumn("items", "form_type", "text");
+    this.ensureColumn("items", "form_status", "text");
+    this.ensureColumn("items", "form_data", "text");
+    this.ensureColumn("items", "form_decided_by", "text");
+    this.ensureColumn("items", "is_encrypted", "integer not null default 0");
     this.ensureColumn("share_links", "passcode_hash", "text");
     this.seedBuiltinRoles();
   }
@@ -418,6 +429,7 @@ export class LocalStore implements DataStore {
           ? null
           : Number(row.auto_expire_days),
       announcementOnly: Boolean(row.announcement_only),
+      encrypted: Boolean(row.encrypted),
       createdBy: String(row.created_by),
       createdAt: String(row.created_at),
     };
@@ -684,6 +696,27 @@ export class LocalStore implements DataStore {
 
     const taskAssigneeId = row.task_assignee_id ? String(row.task_assignee_id) : null;
     const approvedBy = row.approved_by ? String(row.approved_by) : null;
+    const formDecidedBy = row.form_decided_by ? String(row.form_decided_by) : null;
+
+    let viewOnceOpenedBy: string[] = [];
+    if (row.view_once_opened_by) {
+      try {
+        const parsed = JSON.parse(String(row.view_once_opened_by));
+        if (Array.isArray(parsed)) viewOnceOpenedBy = parsed.map(String);
+      } catch {
+        viewOnceOpenedBy = [];
+      }
+    }
+
+    let formData: Record<string, string> | null = null;
+    if (row.form_data) {
+      try {
+        const parsed = JSON.parse(String(row.form_data));
+        if (parsed && typeof parsed === "object") formData = parsed as Record<string, string>;
+      } catch {
+        formData = null;
+      }
+    }
 
     return {
       id,
@@ -713,6 +746,15 @@ export class LocalStore implements DataStore {
       approvedBy,
       approvedByName: approvedBy ? userNamesMap.get(approvedBy) || "Admin" : null,
       approvedAt: row.approved_at ? String(row.approved_at) : null,
+      extractedText: row.extracted_text ? String(row.extracted_text) : null,
+      viewOnce: Boolean(row.view_once),
+      viewOnceOpenedBy,
+      formType: (row.form_type as ActionFormType | null) || null,
+      formStatus: (row.form_status as ActionFormStatus | null) || null,
+      formData,
+      formDecidedBy,
+      formDecidedByName: formDecidedBy ? userNamesMap.get(formDecidedBy) || "Admin" : null,
+      isEncrypted: Boolean(row.is_encrypted),
       createdAt: String(row.created_at),
       senderName: String(row.sender_name || "Staff"),
       senderTitle: String(row.sender_title || "Office Staff"),
@@ -1226,6 +1268,7 @@ export class LocalStore implements DataStore {
     memberIds?: string[];
     autoExpireDays?: number | null;
     announcementOnly?: boolean;
+    encrypted?: boolean;
   }): Promise<Room> {
     const now = new Date().toISOString();
     const id = crypto.randomUUID();
@@ -1239,12 +1282,13 @@ export class LocalStore implements DataStore {
     const autoExpireDays =
       params.autoExpireDays && params.autoExpireDays > 0 ? Math.floor(params.autoExpireDays) : null;
     const announcementOnly = Boolean(params.announcementOnly);
+    const encrypted = Boolean(params.encrypted);
 
     this.db.exec("BEGIN IMMEDIATE");
     try {
       this.db
         .prepare(
-          "insert into rooms (id, name, slug, description, is_default, auto_expire_days, announcement_only, created_by, created_at) values (?, ?, ?, ?, 0, ?, ?, ?, ?)"
+          "insert into rooms (id, name, slug, description, is_default, auto_expire_days, announcement_only, encrypted, created_by, created_at) values (?, ?, ?, ?, 0, ?, ?, ?, ?, ?)"
         )
         .run(
           id,
@@ -1253,6 +1297,7 @@ export class LocalStore implements DataStore {
           params.description.trim(),
           autoExpireDays,
           announcementOnly ? 1 : 0,
+          encrypted ? 1 : 0,
           params.createdBy,
           now
         );
@@ -1276,6 +1321,7 @@ export class LocalStore implements DataStore {
       isDefault: false,
       autoExpireDays,
       announcementOnly,
+      encrypted,
       createdBy: params.createdBy,
       createdAt: now,
     };
@@ -1292,6 +1338,12 @@ export class LocalStore implements DataStore {
     this.db
       .prepare("update rooms set announcement_only = ? where id = ?")
       .run(announcementOnly ? 1 : 0, roomId);
+  }
+
+  async setRoomEncrypted(roomId: string, encrypted: boolean): Promise<void> {
+    this.db
+      .prepare("update rooms set encrypted = ? where id = ?")
+      .run(encrypted ? 1 : 0, roomId);
   }
 
   async setRoomMembers(roomId: string, userIds: string[]): Promise<void> {
@@ -1686,9 +1738,9 @@ export class LocalStore implements DataStore {
     if (params.query && params.query.trim()) {
       const q = `%${params.query.trim().toLowerCase()}%`;
       conditions.push(
-        "(lower(coalesce(i.text_content, '')) like ? or lower(coalesce(i.file_name, '')) like ? or lower(u.name) like ?)"
+        "(lower(coalesce(i.text_content, '')) like ? or lower(coalesce(i.file_name, '')) like ? or lower(coalesce(i.extracted_text, '')) like ? or lower(u.name) like ?)"
       );
-      args.push(q, q, q);
+      args.push(q, q, q, q);
     }
 
     const limit = Math.min(Math.max(params.limit || 50, 1), 300);
@@ -1740,8 +1792,8 @@ export class LocalStore implements DataStore {
     this.db
       .prepare(
         `insert into items
-         (id, scope_type, scope_id, sender_user_id, sender_device_id, item_type, text_content, file_name, file_size, mime_type, storage_key, file_hash, reply_to_item_id, forwarded_from_name, allow_ack, poll_data, scheduled_for, task_assignee_id, task_status, task_due_at, created_at)
-         values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         (id, scope_type, scope_id, sender_user_id, sender_device_id, item_type, text_content, file_name, file_size, mime_type, storage_key, file_hash, reply_to_item_id, forwarded_from_name, allow_ack, poll_data, scheduled_for, task_assignee_id, task_status, task_due_at, extracted_text, view_once, view_once_opened_by, form_type, form_status, form_data, is_encrypted, created_at)
+         values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?)`
       )
       .run(
         id,
@@ -1764,6 +1816,12 @@ export class LocalStore implements DataStore {
         params.taskAssigneeId || null,
         params.taskAssigneeId ? params.taskStatus || "pending" : params.taskStatus || null,
         params.taskDueAt || null,
+        params.extractedText || null,
+        params.viewOnce ? 1 : 0,
+        params.formType || null,
+        params.formType ? "pending" : null,
+        params.formData ? JSON.stringify(params.formData) : null,
+        params.isEncrypted ? 1 : 0,
         now
       );
 
@@ -2315,6 +2373,129 @@ export class LocalStore implements DataStore {
     return this.getItemById(itemId);
   }
 
+  async listPendingReaders(
+    itemId: string
+  ): Promise<Array<{ userId: string; name: string; title: string }>> {
+    const item = await this.getItemById(itemId);
+    if (!item || item.scopeType === "personal") return [];
+
+    let candidateUsers: Array<{ userId: string; name: string; title: string }> = [];
+    if (item.scopeType === "dm") {
+      const peerIds = item.scopeId.split("__").filter((u) => u && u !== item.senderUserId);
+      if (peerIds.length > 0) {
+        const rows = this.db
+          .prepare(
+            `select id, name, title from users where status = 'active' and id in (${peerIds
+              .map(() => "?")
+              .join(",")})`
+          )
+          .all(...peerIds) as Array<Record<string, unknown>>;
+        candidateUsers = rows.map((r) => ({
+          userId: String(r.id),
+          name: String(r.name),
+          title: String(r.title || "Staff"),
+        }));
+      }
+    } else {
+      const rows = this.db
+        .prepare(
+          `select distinct u.id, u.name, u.title
+           from users u
+           left join room_members rm on rm.user_id = u.id and rm.room_id = ?
+           where u.status = 'active' and u.id != ? and (u.role = 'admin' or rm.user_id is not null)`
+        )
+        .all(item.scopeId, item.senderUserId) as Array<Record<string, unknown>>;
+      candidateUsers = rows.map((r) => ({
+        userId: String(r.id),
+        name: String(r.name),
+        title: String(r.title || "Staff"),
+      }));
+    }
+
+    const doneIds = new Set<string>(item.receipts.map((r) => r.userId));
+    if (item.allowAck) {
+      const ackSet = new Set<string>(item.acks.map((a) => a.userId));
+      return candidateUsers.filter((u) => !ackSet.has(u.userId));
+    }
+    return candidateUsers.filter((u) => !doneIds.has(u.userId));
+  }
+
+  async markViewOnceOpened(
+    itemId: string,
+    userId: string
+  ): Promise<{ openedNow: boolean; item: ItemWithSender | null }> {
+    const existing = await this.getItemById(itemId);
+    if (!existing) return { openedNow: false, item: null };
+    if (!existing.viewOnce || existing.senderUserId === userId) {
+      return { openedNow: true, item: existing };
+    }
+    const opened = existing.viewOnceOpenedBy || [];
+    if (opened.includes(userId)) {
+      return { openedNow: false, item: existing };
+    }
+    const nextOpened = [...opened, userId];
+    this.db
+      .prepare("update items set view_once_opened_by = ? where id = ?")
+      .run(JSON.stringify(nextOpened), itemId);
+    const updated = await this.getItemById(itemId);
+    return { openedNow: true, item: updated };
+  }
+
+  async setItemFormDecision(params: {
+    itemId: string;
+    formStatus: Extract<ActionFormStatus, "approved" | "rejected">;
+    decidedBy: string;
+  }): Promise<ItemWithSender | null> {
+    this.db
+      .prepare("update items set form_status = ?, form_decided_by = ? where id = ?")
+      .run(params.formStatus, params.decidedBy, params.itemId);
+    return this.getItemById(params.itemId);
+  }
+
+  async pruneOldItems(params: {
+    olderThanDays: number;
+    roomId?: string | null;
+  }): Promise<{ deletedCount: number; freedBytes: number }> {
+    const cutoff = new Date(
+      Date.now() - Math.max(1, params.olderThanDays) * 86_400_000
+    ).toISOString();
+    const rows = params.roomId
+      ? (this.db
+          .prepare(
+            `select i.id, i.storage_key, coalesce(i.file_size, 0) as file_size
+             from items i
+             where i.scope_type = 'room' and i.scope_id = ? and i.pinned_at is null and i.created_at < ?
+               and not exists (select 1 from item_stars s where s.item_id = i.id)`
+          )
+          .all(params.roomId, cutoff) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare(
+            `select i.id, i.storage_key, coalesce(i.file_size, 0) as file_size
+             from items i
+             where i.pinned_at is null and i.created_at < ?
+               and not exists (select 1 from item_stars s where s.item_id = i.id)`
+          )
+          .all(cutoff) as Array<Record<string, unknown>>);
+
+    let deletedCount = 0;
+    let freedBytes = 0;
+    for (const r of rows) {
+      const id = String(r.id);
+      const key = r.storage_key ? String(r.storage_key) : null;
+      const size = Number(r.file_size || 0);
+      this.db.prepare("delete from items where id = ?").run(id);
+      deletedCount++;
+      freedBytes += size;
+      if (key) {
+        const refs = await this.countStorageKeyRefs(key);
+        if (refs === 0) {
+          await this.deleteStoredFile(key);
+        }
+      }
+    }
+    return { deletedCount, freedBytes };
+  }
+
   async searchAllScopes(params: {
     userId: string;
     role: Role;
@@ -2349,11 +2530,11 @@ export class LocalStore implements DataStore {
          join users u on u.id = i.sender_user_id
          left join devices d on d.id = i.sender_device_id
          where (${scopeClauses.join(" or ")})
-           and (lower(coalesce(i.text_content, '')) like ? or lower(coalesce(i.file_name, '')) like ? or lower(u.name) like ?)
+           and (lower(coalesce(i.text_content, '')) like ? or lower(coalesce(i.file_name, '')) like ? or lower(coalesce(i.extracted_text, '')) like ? or lower(u.name) like ?)
          order by i.created_at desc
          limit ?`
       )
-      .all(...scopeArgs, needle, needle, needle, params.limit || 40) as Array<Record<string, unknown>>;
+      .all(...scopeArgs, needle, needle, needle, needle, params.limit || 40) as Array<Record<string, unknown>>;
 
     return this.hydrateItemRowsSync(rows, params.userId);
   }

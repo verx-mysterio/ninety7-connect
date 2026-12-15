@@ -3,7 +3,7 @@ import { requireSession, userHasPermission } from "@/lib/auth/guards";
 import { sendPushForItem } from "@/lib/push";
 import { publishRealtime } from "@/lib/realtime/bus";
 import { getStore } from "@/lib/store";
-import type { ItemType, ScopeType } from "@/lib/types";
+import type { ActionFormType, ItemType, ScopeType } from "@/lib/types";
 import { classifyItemType } from "@/lib/utils";
 
 export const dynamic = "force-dynamic";
@@ -110,6 +110,11 @@ export async function POST(req: Request) {
     scheduledFor?: string;
     taskAssigneeId?: string;
     taskDueAt?: string;
+    extractedText?: string;
+    viewOnce?: boolean;
+    formType?: ActionFormType;
+    formData?: Record<string, string>;
+    isEncrypted?: boolean;
   };
 
   const scopeType = body.scopeType || "personal";
@@ -147,9 +152,13 @@ export async function POST(req: Request) {
   const pollOptions = Array.isArray(body.pollOptions)
     ? body.pollOptions.map((o) => String(o).trim()).filter(Boolean)
     : [];
+  const formType =
+    body.formType && ["leave", "repair", "gate_pass"].includes(body.formType)
+      ? body.formType
+      : null;
 
-  if (!textContent && !storageKey && !(pollQuestion && pollOptions.length >= 2)) {
-    return NextResponse.json({ error: "Provide text, a poll, or an uploaded file." }, { status: 400 });
+  if (!textContent && !storageKey && !(pollQuestion && pollOptions.length >= 2) && !formType) {
+    return NextResponse.json({ error: "Provide text, a poll, a form, or an uploaded file." }, { status: 400 });
   }
 
   if (scopeType === "dm" && !userHasPermission(auth.session, "direct_messages")) {
@@ -204,6 +213,18 @@ export async function POST(req: Request) {
     taskAssigneeId: body.taskAssigneeId || null,
     taskStatus: body.taskAssigneeId ? "pending" : null,
     taskDueAt: body.taskDueAt || null,
+    extractedText: body.extractedText?.trim().slice(0, 8000) || null,
+    viewOnce: Boolean(body.viewOnce),
+    formType,
+    formData:
+      body.formData && typeof body.formData === "object"
+        ? Object.fromEntries(
+            Object.entries(body.formData)
+              .slice(0, 12)
+              .map(([k, v]) => [String(k).slice(0, 40), String(v).slice(0, 300)])
+          )
+        : null,
+    isEncrypted: Boolean(body.isEncrypted),
   });
 
   await store.markChannelRead(auth.session.user.id, scopeType, scopeId);

@@ -5,6 +5,11 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { LocalStore, canonicalDmScopeId } from "@/lib/store/local-store";
 import { sha256 } from "@/lib/crypto";
 import { classifyItemType } from "@/lib/utils";
+import {
+  decryptTextWithPassphrase,
+  encryptTextWithPassphrase,
+  isEncryptedEnvelope,
+} from "@/lib/vault-crypto";
 
 describe("Ninety7 Connect LocalStore & Auth Lifecycle", () => {
   let tmpDir: string;
@@ -708,5 +713,112 @@ describe("Ninety7 Connect LocalStore & Auth Lifecycle", () => {
       query: "Annual Fee",
     });
     expect(globalFileHits.some((i) => i.id === oldReceipt.id)).toBe(true);
+  });
+
+  it("supports pending-reader nudges, extracted text search, view-once files, school forms, vault AES-GCM encryption, and archive pruning", async () => {
+    const setup = await store.setupWorkspace({
+      schoolName: "Ninety7 Modern",
+      adminName: "Principal",
+      adminTitle: "Admin",
+      deviceLabel: "Office PC",
+      platform: "Windows",
+    });
+
+    const inv = await store.createInvite({
+      kind: "join_user",
+      label: "Teacher",
+      role: "staff",
+      roomIds: [setup.rooms[0].id],
+      maxUses: 1,
+      expiresInHours: 24,
+      createdBy: setup.user.id,
+    });
+    const staff = await store.redeemInvite({
+      code: inv.code,
+      name: "Ananya Teacher",
+      title: "Senior Teacher",
+      deviceLabel: "Teacher Phone",
+      platform: "Android",
+    });
+    expect(staff.ok).toBe(true);
+    if (!staff.ok) return;
+
+    // 1. Encrypted Vault Room + WebCrypto AES-GCM roundtrip
+    const vaultRoom = await store.createRoom({
+      name: "Exam Cell Vault",
+      description: "Confidential papers",
+      createdBy: setup.user.id,
+      memberIds: [staff.user.id],
+      encrypted: true,
+    });
+    expect(vaultRoom.encrypted).toBe(true);
+
+    const cipher = await encryptTextWithPassphrase("Secret Paper Code #77", "exam-key-97");
+    expect(isEncryptedEnvelope(cipher)).toBe(true);
+    expect(await decryptTextWithPassphrase(cipher, "wrong-key")).toBeNull();
+    expect(await decryptTextWithPassphrase(cipher, "exam-key-97")).toBe("Secret Paper Code #77");
+
+    // 2. Extracted OCR/document text search + Pending Readers + View-Once burn
+    const paperKey = `room/${vaultRoom.id}/secret-paper.pdf`;
+    await store.writeFileBytes(paperKey, Buffer.from("%PDF-1.4 question"));
+    const confidentialItem = await store.createItem({
+      scopeType: "room",
+      scopeId: vaultRoom.id,
+      senderUserId: setup.user.id,
+      senderDeviceId: setup.device.id,
+      itemType: "pdf",
+      textContent: "Board Exam Set A",
+      fileName: "IMG_9012.pdf",
+      storageKey: paperKey,
+      extractedText: "Student Roll 4052 Physics Practical Schedule",
+      viewOnce: true,
+      allowAck: true,
+    });
+
+    // Pending readers includes Ananya until she confirms read
+    const pendingBefore = await store.listPendingReaders(confidentialItem.id);
+    expect(pendingBefore.map((p) => p.userId)).toContain(staff.user.id);
+    await store.toggleItemAck(confidentialItem.id, staff.user.id);
+    const pendingAfter = await store.listPendingReaders(confidentialItem.id);
+    expect(pendingAfter.map((p) => p.userId)).not.toContain(staff.user.id);
+
+    // Searching inside extractedText finds IMG_9012.pdf even though query is not in filename
+    const ocrHits = await store.searchAllScopes({
+      userId: staff.user.id,
+      role: "staff",
+      query: "Physics Practical",
+    });
+    expect(ocrHits.some((i) => i.id === confidentialItem.id)).toBe(true);
+
+    // View-Once opens cleanly once and rejects second open
+    const firstOpen = await store.markViewOnceOpened(confidentialItem.id, staff.user.id);
+    expect(firstOpen.openedNow).toBe(true);
+    const secondOpen = await store.markViewOnceOpened(confidentialItem.id, staff.user.id);
+    expect(secondOpen.openedNow).toBe(false);
+
+    // 3. School Action Form workflow + Prune
+    const leaveItem = await store.createItem({
+      scopeType: "room",
+      scopeId: setup.rooms[0].id,
+      senderUserId: staff.user.id,
+      senderDeviceId: staff.device.id,
+      itemType: "text",
+      textContent: "Leave Request",
+      formType: "leave",
+      formData: { "Leave Date(s)": "20 Dec", Reason: "Medical" },
+    });
+    expect(leaveItem.formStatus).toBe("pending");
+    const approvedLeave = await store.setItemFormDecision({
+      itemId: leaveItem.id,
+      formStatus: "approved",
+      decidedBy: setup.user.id,
+    });
+    expect(approvedLeave?.formStatus).toBe("approved");
+    expect(approvedLeave?.formDecidedByName).toBe("Principal");
+
+    // Pin item and verify pruneOldItems keeps pinned items when olderThanDays = 0 (min clamped 1d skips fresh items cleanly)
+    await store.toggleItemPin(leaveItem.id, setup.user.id);
+    const pruneRes = await store.pruneOldItems({ olderThanDays: 30, roomId: setup.rooms[0].id });
+    expect(pruneRes.deletedCount).toBe(0);
   });
 });

@@ -1,5 +1,6 @@
 "use client";
 
+import { extractSearchableFileText } from "@/lib/doc-text";
 import type { ItemWithSender, ScopeType } from "@/lib/types";
 
 async function computeSha256Hex(file: File): Promise<string | null> {
@@ -69,9 +70,14 @@ export async function uploadAndCreateItem(params: {
   scheduledFor?: string | null;
   taskAssigneeId?: string | null;
   taskDueAt?: string | null;
+  viewOnce?: boolean;
+  isEncrypted?: boolean;
 }): Promise<ItemWithSender> {
   params.onProgress?.(2);
-  const fileHash = await computeSha256Hex(params.file);
+  const [fileHash, extractedText] = await Promise.all([
+    computeSha256Hex(params.file),
+    params.isEncrypted ? Promise.resolve(null) : extractSearchableFileText(params.file),
+  ]);
   params.onProgress?.(6);
 
   const prepareRes = await fetch("/api/files/prepare", {
@@ -108,6 +114,8 @@ export async function uploadAndCreateItem(params: {
     }
   } else {
     const form = new FormData();
+    form.append("scopeType", params.scopeType);
+    form.append("scopeId", params.scopeId);
     form.append("storageKey", target.storageKey);
     form.append("file", params.file);
     const uploadRes = await uploadWithXhr({
@@ -140,6 +148,9 @@ export async function uploadAndCreateItem(params: {
       scheduledFor: params.scheduledFor || undefined,
       taskAssigneeId: params.taskAssigneeId || undefined,
       taskDueAt: params.taskDueAt || undefined,
+      extractedText: extractedText || undefined,
+      viewOnce: Boolean(params.viewOnce),
+      isEncrypted: Boolean(params.isEncrypted),
     }),
   });
   const created = await createRes.json();

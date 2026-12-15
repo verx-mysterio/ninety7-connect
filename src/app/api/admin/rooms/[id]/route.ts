@@ -15,6 +15,7 @@ export async function PATCH(
     memberIds?: string[];
     autoExpireDays?: number | null;
     announcementOnly?: boolean;
+    encrypted?: boolean;
   };
 
   const store = getStore();
@@ -26,6 +27,9 @@ export async function PATCH(
   }
   if (body.announcementOnly !== undefined) {
     await store.setRoomAnnouncementOnly(id, Boolean(body.announcementOnly));
+  }
+  if (body.encrypted !== undefined) {
+    await store.setRoomEncrypted(id, Boolean(body.encrypted));
   }
 
   publishRealtime({ type: "workspace:updated" });

@@ -1,0 +1,59 @@
+{
+  "name": "ninety7-connect-desktop",
+  "version": "1.0.0",
+  "description": "Ninety7 Connect native Windows desktop application with system tray, global hotkey, and persistent cross-network sync.",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "pack": "electron-builder --dir",
+    "dist:win": "electron-builder --win nsis portable"
+  },
+  "dependencies": {
+    "electron-store": "^8.2.0"
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.ninety7.connect",
+    "productName": "Ninety7 Connect",
+    "artifactName": "Ninety7-Connect-${target}.${ext}",
+    "directories": {
+      "output": "dist",
+      "buildResources": "resources"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "offline.html",
+      "resources/**/*"
+    ],
+    "win": {
+      "icon": "resources/ninety7_icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        },
+        {
+          "target": "portable",
+          "arch": ["x64"]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Ninety7 Connect",
+      "installerIcon": "resources/ninety7_icon.ico",
+      "uninstallerIcon": "resources/ninety7_icon.ico"
+    },
+    "portable": {
+      "artifactName": "Ninety7-Connect-Portable.exe"
+    }
+  }
+}

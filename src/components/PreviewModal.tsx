@@ -19,6 +19,7 @@ import { formatBytes } from "@/lib/utils";
 interface PreviewModalProps {
   item: ItemWithSender | null;
   currentUserRole?: Role;
+  viewerName?: string;
   onItemUpdated?: (updated: ItemWithSender) => void;
   onClose: () => void;
 }
@@ -40,6 +41,7 @@ function getPreviewKind(item: ItemWithSender): "image" | "video" | "pdf" | "xlsx
 export function PreviewModal({
   item,
   currentUserRole,
+  viewerName = "Ninety7 Staff",
   onItemUpdated,
   onClose,
 }: PreviewModalProps) {
@@ -224,9 +226,24 @@ export function PreviewModal({
       </div>
 
       <div
-        className="flex flex-1 flex-col items-center justify-center overflow-auto p-4"
+        className="relative flex flex-1 flex-col items-center justify-center overflow-auto p-4"
         onClick={(e) => e.stopPropagation()}
       >
+        {item.viewOnce && (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none fixed inset-16 z-10 flex flex-wrap items-center justify-around gap-12 overflow-hidden opacity-20 select-none"
+          >
+            {Array.from({ length: 6 }).map((_, idx) => (
+              <div
+                key={idx}
+                className="-rotate-24 text-center text-sm font-black tracking-widest text-rose-400 uppercase"
+              >
+                CONFIDENTIAL · {viewerName} · {new Date().toLocaleDateString()}
+              </div>
+            ))}
+          </div>
+        )}
         {docError && (
           <div className="mb-3 rounded-xl bg-rose-500/20 px-4 py-2 text-xs text-rose-200">
             {docError}

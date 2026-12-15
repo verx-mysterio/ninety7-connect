@@ -1,5 +1,7 @@
 import type { PermissionKey } from "@/lib/permissions";
 import type {
+  ActionFormStatus,
+  ActionFormType,
   AuditLogEntry,
   CustomRole,
   Device,
@@ -64,6 +66,11 @@ export interface CreateItemParams {
   taskAssigneeId?: string | null;
   taskStatus?: TaskStatus | null;
   taskDueAt?: string | null;
+  extractedText?: string | null;
+  viewOnce?: boolean;
+  formType?: ActionFormType | null;
+  formData?: Record<string, string> | null;
+  isEncrypted?: boolean;
 }
 
 export interface DataStore {
@@ -132,10 +139,12 @@ export interface DataStore {
     memberIds?: string[];
     autoExpireDays?: number | null;
     announcementOnly?: boolean;
+    encrypted?: boolean;
   }): Promise<Room>;
   setRoomMembers(roomId: string, userIds: string[]): Promise<void>;
   setRoomAutoExpire(roomId: string, autoExpireDays: number | null): Promise<void>;
   setRoomAnnouncementOnly(roomId: string, announcementOnly: boolean): Promise<void>;
+  setRoomEncrypted(roomId: string, encrypted: boolean): Promise<void>;
   deleteRoom(roomId: string): Promise<boolean>;
   canAccessScope(
     userId: string,
@@ -230,6 +239,20 @@ export interface DataStore {
     approverUserId: string,
     opts?: { newStorageKey?: string | null; newFileSize?: number | null }
   ): Promise<ItemWithSender | null>;
+  listPendingReaders(itemId: string): Promise<Array<{ userId: string; name: string; title: string }>>;
+  markViewOnceOpened(
+    itemId: string,
+    userId: string
+  ): Promise<{ openedNow: boolean; item: ItemWithSender | null }>;
+  setItemFormDecision(params: {
+    itemId: string;
+    formStatus: Extract<ActionFormStatus, "approved" | "rejected">;
+    decidedBy: string;
+  }): Promise<ItemWithSender | null>;
+  pruneOldItems(params: {
+    olderThanDays: number;
+    roomId?: string | null;
+  }): Promise<{ deletedCount: number; freedBytes: number }>;
   listRoomItemsForExport(roomId: string): Promise<ItemWithSender[]>;
 
   markItemsSeen(itemIds: string[], userId: string): Promise<void>;
