@@ -19,6 +19,15 @@ export async function GET(req: Request) {
   const query = searchParams.get("q") || "";
   const before = searchParams.get("before") || undefined;
   const since = searchParams.get("since") || undefined;
+  const idsParam = searchParams.get("ids") || "";
+  const idFilter = idsParam
+    ? new Set(
+        idsParam
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+      )
+    : null;
   const parsedLimit = Number(searchParams.get("limit") || "50");
   const pageSize = Math.min(Math.max(Number.isFinite(parsedLimit) ? parsedLimit : 50, 1), 250);
 
@@ -46,12 +55,13 @@ export async function GET(req: Request) {
     query,
     before,
     since,
-    limit: pageSize + 1,
+    limit: idFilter ? 200 : pageSize + 1,
     requesterUserId: auth.session.user.id,
   });
 
-  const hasMore = rawItems.length > pageSize;
-  const items = hasMore ? rawItems.slice(0, pageSize) : rawItems;
+  const scopedItems = idFilter ? rawItems.filter((item) => idFilter.has(item.id)) : rawItems;
+  const hasMore = idFilter ? false : scopedItems.length > pageSize;
+  const items = hasMore ? scopedItems.slice(0, pageSize) : scopedItems;
 
   // Run read/seen receipts asynchronously after sending the fast JSON response
   const unseenItemIds = items
@@ -92,10 +102,14 @@ export async function POST(req: Request) {
     fileSize?: number;
     mimeType?: string;
     storageKey?: string;
+    fileHash?: string;
     replyToItemId?: string;
     allowAck?: boolean;
     pollQuestion?: string;
     pollOptions?: string[];
+    scheduledFor?: string;
+    taskAssigneeId?: string;
+    taskDueAt?: string;
   };
 
   const scopeType = body.scopeType || "personal";
@@ -157,8 +171,16 @@ export async function POST(req: Request) {
     );
   }
 
-  if (storageKey && !storageKey.startsWith(`${scopeType}/${scopeId}/`)) {
+  if (storageKey && !storageKey.startsWith(`${scopeType}/${scopeId}/`) && !body.fileHash) {
     return NextResponse.json({ error: "Invalid storage key for target channel." }, { status: 400 });
+  }
+
+  let scheduledForIso: string | null = null;
+  if (body.scheduledFor) {
+    const parsed = new Date(body.scheduledFor);
+    if (!Number.isNaN(parsed.getTime()) && parsed.getTime() > Date.now() + 5_000) {
+      scheduledForIso = parsed.toISOString();
+    }
   }
 
   const itemType = classifyItemType(body.mimeType, fileName, Boolean(textContent || pollQuestion));
@@ -173,15 +195,22 @@ export async function POST(req: Request) {
     fileSize: body.fileSize ?? null,
     mimeType: body.mimeType || null,
     storageKey,
+    fileHash: body.fileHash?.trim().toLowerCase() || null,
     replyToItemId: body.replyToItemId || null,
     allowAck: Boolean(body.allowAck),
     pollQuestion,
     pollOptions,
+    scheduledFor: scheduledForIso,
+    taskAssigneeId: body.taskAssigneeId || null,
+    taskStatus: body.taskAssigneeId ? "pending" : null,
+    taskDueAt: body.taskDueAt || null,
   });
 
   await store.markChannelRead(auth.session.user.id, scopeType, scopeId);
   publishRealtime({ type: "item:created", item });
-  sendPushForItem(store, item).catch(() => {});
+  if (!scheduledForIso) {
+    sendPushForItem(store, item).catch(() => {});
+  }
 
   return NextResponse.json({ item }, { status: 201 });
 }

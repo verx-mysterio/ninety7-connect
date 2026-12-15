@@ -32,6 +32,7 @@ import {
   UploadCloud,
   User as UserIcon,
   UserPlus,
+  Users,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -41,6 +42,12 @@ import {
   writeCachedChannel,
 } from "@/lib/chat-cache";
 import { uploadAndCreateItem } from "@/lib/client-upload";
+import {
+  enqueueOutboxItem,
+  listOutboxItems,
+  type OutboxEntry,
+  removeOutboxItem,
+} from "@/lib/outbox";
 import { hasAnyAdminPermission, type PermissionKey } from "@/lib/permissions";
 import {
   type ChatWallpaperId,
@@ -54,6 +61,7 @@ import type {
   ItemWithSender,
   RealtimeEvent,
   ScopeType,
+  TaskStatus,
 } from "@/lib/types";
 import { canonicalDmScopeId, formatBytes } from "@/lib/utils";
 import { AdminPanel } from "./AdminPanel";
@@ -71,7 +79,9 @@ import { PreviewModal } from "./PreviewModal";
 import { ProfileView } from "./ProfileView";
 import { ScanToPdfModal } from "./ScanToPdfModal";
 import { ShareLinkModal } from "./ShareLinkModal";
+import { StaffDirectoryModal } from "./StaffDirectoryModal";
 import { StarredDrawer } from "./StarredDrawer";
+import { TasksModal } from "./TasksModal";
 
 interface WorkspaceAppProps {
   bootstrap: BootstrapPayload;
@@ -198,6 +208,8 @@ export function WorkspaceApp({
 
   const [sending, setSending] = useState(false);
   const [uploadStatus, setUploadStatus] = useState<string | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
+  const [outboxEntries, setOutboxEntries] = useState<OutboxEntry[]>([]);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -211,6 +223,8 @@ export function WorkspaceApp({
   const [appsModalOpen, setAppsModalOpen] = useState(false);
   const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
   const [starredDrawerOpen, setStarredDrawerOpen] = useState(false);
+  const [tasksModalOpen, setTasksModalOpen] = useState(false);
+  const [staffDirOpen, setStaffDirOpen] = useState(false);
   const [pollModalOpen, setPollModalOpen] = useState(false);
   const [shareItem, setShareItem] = useState<ItemWithSender | null>(null);
   const [forwardingItem, setForwardingItem] = useState<ItemWithSender | null>(null);
@@ -515,6 +529,13 @@ export function WorkspaceApp({
         return;
       }
       if (event.type === "item:created") {
+        if (
+          event.item.scheduledFor &&
+          new Date(event.item.scheduledFor).getTime() > Date.now() &&
+          event.item.senderUserId !== user.id
+        ) {
+          return;
+        }
         const cur = channelRef.current;
         if (
           event.item.scopeType === cur.scopeType &&
@@ -591,6 +612,66 @@ export function WorkspaceApp({
         }
         return;
       }
+      if (event.type === "item:edited") {
+        const cur = channelRef.current;
+        if (event.scopeType === cur.scopeType && event.scopeId === cur.scopeId) {
+          setItems((prev) =>
+            prev.map((i) =>
+              i.id === event.itemId
+                ? { ...i, textContent: event.textContent, editedAt: event.editedAt }
+                : i
+            )
+          );
+        }
+        return;
+      }
+      if (event.type === "item:task") {
+        const cur = channelRef.current;
+        if (event.scopeType === cur.scopeType && event.scopeId === cur.scopeId) {
+          setItems((prev) =>
+            prev.map((i) =>
+              i.id === event.itemId
+                ? {
+                    ...i,
+                    taskAssigneeId: event.taskAssigneeId,
+                    taskAssigneeName: event.taskAssigneeName,
+                    taskStatus: event.taskStatus,
+                    taskDueAt: event.taskDueAt,
+                  }
+                : i
+            )
+          );
+        }
+        return;
+      }
+      if (event.type === "item:approved") {
+        const cur = channelRef.current;
+        if (event.scopeType === cur.scopeType && event.scopeId === cur.scopeId) {
+          setItems((prev) =>
+            prev.map((i) =>
+              i.id === event.itemId
+                ? {
+                    ...i,
+                    approvedBy: event.approvedBy,
+                    approvedByName: event.approvedByName,
+                    approvedAt: event.approvedAt,
+                  }
+                : i
+            )
+          );
+          setPreviewItem((curPrev) =>
+            curPrev && curPrev.id === event.itemId
+              ? {
+                  ...curPrev,
+                  approvedBy: event.approvedBy,
+                  approvedByName: event.approvedByName,
+                  approvedAt: event.approvedAt,
+                }
+              : curPrev
+          );
+        }
+        return;
+      }
       if (event.type === "item:deleted") {
         const cur = channelRef.current;
         if (event.scopeType === cur.scopeType && event.scopeId === cur.scopeId) {
@@ -656,8 +737,9 @@ export function WorkspaceApp({
     }
   }, [bootstrap.supabaseUrl, bootstrap.supabaseAnonKey, handleRealtimeEvent]);
 
-  // Silent zero-flicker delta sync when returning to tab or while viewing chat
+  // Silent zero-flicker delta sync + metadata (ticks/reactions/tasks/edits) refresh
   useEffect(() => {
+    let syncCount = 0;
     const syncDelta = async () => {
       if (
         typeof document === "undefined" ||
@@ -670,38 +752,72 @@ export function WorkspaceApp({
       ) {
         return;
       }
+      syncCount++;
       const cur = channelRef.current;
       const latest = itemsRef.current[0]?.createdAt;
-      if (!latest) return;
       try {
-        const params = new URLSearchParams({
-          scopeType: cur.scopeType,
-          scopeId: cur.scopeId,
-          since: latest,
-          limit: "30",
-        });
-        const res = await fetch(`/api/items?${params.toString()}`, { cache: "no-store" });
-        if (!res.ok) return;
-        const data = (await res.json()) as { items?: ItemWithSender[] };
-        const incoming = data.items || [];
-        if (incoming.length === 0) return;
-        if (
-          channelRef.current.scopeType !== cur.scopeType ||
-          channelRef.current.scopeId !== cur.scopeId
-        ) {
-          return;
-        }
-        setItems((prev) => {
-          const existing = new Set(prev.map((p) => p.id));
-          const brandNew = incoming.filter((i) => !existing.has(i.id));
-          if (brandNew.length === 0) return prev;
-          if (brandNew.some((i) => i.senderDeviceId !== device.id)) {
-            playNotificationChime();
+        if (latest) {
+          const params = new URLSearchParams({
+            scopeType: cur.scopeType,
+            scopeId: cur.scopeId,
+            since: latest,
+            limit: "30",
+          });
+          const res = await fetch(`/api/items?${params.toString()}`, { cache: "no-store" });
+          if (res.ok) {
+            const data = (await res.json()) as { items?: ItemWithSender[] };
+            const incoming = data.items || [];
+            if (
+              incoming.length > 0 &&
+              channelRef.current.scopeType === cur.scopeType &&
+              channelRef.current.scopeId === cur.scopeId
+            ) {
+              setItems((prev) => {
+                const existing = new Set(prev.map((p) => p.id));
+                const brandNew = incoming.filter((i) => !existing.has(i.id));
+                if (brandNew.length === 0) return prev;
+                if (brandNew.some((i) => i.senderDeviceId !== device.id)) {
+                  playNotificationChime();
+                }
+                const merged = [...brandNew, ...prev];
+                writeCachedChannel(cur.scopeType, cur.scopeId, merged, hasMoreItems).catch(
+                  () => {}
+                );
+                return merged;
+              });
+            }
           }
-          const merged = [...brandNew, ...prev];
-          writeCachedChannel(cur.scopeType, cur.scopeId, merged, hasMoreItems).catch(() => {});
-          return merged;
-        });
+        }
+
+        // Every 2nd tick, silently sync read receipts / reactions / tasks / edits in-place
+        const trackedIds = itemsRef.current
+          .filter((i) => !i.pendingOffline)
+          .slice(0, 35)
+          .map((i) => i.id);
+        if (trackedIds.length > 0 && syncCount % 2 === 0) {
+          const metaParams = new URLSearchParams({
+            scopeType: cur.scopeType,
+            scopeId: cur.scopeId,
+            ids: trackedIds.join(","),
+          });
+          const metaRes = await fetch(`/api/items?${metaParams.toString()}`, {
+            cache: "no-store",
+          });
+          if (metaRes.ok) {
+            const metaData = (await metaRes.json()) as { items?: ItemWithSender[] };
+            const refreshed = metaData.items || [];
+            if (
+              refreshed.length > 0 &&
+              channelRef.current.scopeType === cur.scopeType &&
+              channelRef.current.scopeId === cur.scopeId
+            ) {
+              const mapById = new Map(refreshed.map((r) => [r.id, r]));
+              setItems((prev) =>
+                prev.map((old) => mapById.get(old.id) || old)
+              );
+            }
+          }
+        }
       } catch {
         // Silent background check
       }
@@ -724,6 +840,61 @@ export function WorkspaceApp({
     };
   }, [device.id, hasMoreItems, loadingItems, navTab, refreshing, searchQuery, typeFilter]);
 
+  // Offline Outbox load + auto-flush on reconnect
+  useEffect(() => {
+    listOutboxItems(channel.scopeType, channel.scopeId).then(setOutboxEntries);
+  }, [channel.scopeType, channel.scopeId]);
+
+  useEffect(() => {
+    const flushOutbox = async () => {
+      if (typeof navigator !== "undefined" && !navigator.onLine) return;
+      const queued = await listOutboxItems();
+      if (queued.length === 0) return;
+      let flushedCount = 0;
+      for (const entry of queued) {
+        try {
+          const res = await fetch("/api/items", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              scopeType: entry.scopeType,
+              scopeId: entry.scopeId,
+              textContent: entry.textContent,
+              replyToItemId: entry.replyToItemId || undefined,
+              allowAck: Boolean(entry.allowAck),
+              scheduledFor: entry.scheduledFor || undefined,
+              taskAssigneeId: entry.taskAssigneeId || undefined,
+              taskDueAt: entry.taskDueAt || undefined,
+            }),
+          });
+          if (res.ok) {
+            const data = (await res.json()) as { item: ItemWithSender };
+            await removeOutboxItem(entry.localId);
+            setOutboxEntries((prev) => prev.filter((o) => o.localId !== entry.localId));
+            if (
+              channelRef.current.scopeType === entry.scopeType &&
+              channelRef.current.scopeId === entry.scopeId
+            ) {
+              setItems((prev) =>
+                prev.some((i) => i.id === data.item.id) ? prev : [data.item, ...prev]
+              );
+            }
+            flushedCount++;
+          }
+        } catch {
+          break;
+        }
+      }
+      if (flushedCount > 0) {
+        setToastMsg(`Sent ${flushedCount} queued offline message${flushedCount > 1 ? "s" : ""}`);
+      }
+    };
+
+    window.addEventListener("online", flushOutbox);
+    flushOutbox();
+    return () => window.removeEventListener("online", flushOutbox);
+  }, []);
+
   useEffect(() => {
     const targetId = pendingScrollItemIdRef.current;
     if (!targetId || loadingItems) return;
@@ -734,7 +905,122 @@ export function WorkspaceApp({
     }
   }, [items, loadingItems]);
 
-  const orderedItems = useMemo(() => [...items].reverse(), [items]);
+  const orderedItems = useMemo(() => {
+    const serverChrono = [...items].reverse();
+    const pendingMapped: ItemWithSender[] = outboxEntries.map((entry) => ({
+      id: entry.localId,
+      scopeType: entry.scopeType,
+      scopeId: entry.scopeId,
+      senderUserId: user.id,
+      senderDeviceId: device.id,
+      itemType: "text",
+      textContent: entry.textContent,
+      fileName: null,
+      fileSize: null,
+      mimeType: null,
+      storageKey: null,
+      pinnedAt: null,
+      pinnedBy: null,
+      replyToItemId: entry.replyToItemId || null,
+      forwardedFromName: null,
+      allowAck: Boolean(entry.allowAck),
+      poll: null,
+      scheduledFor: entry.scheduledFor || null,
+      taskAssigneeId: entry.taskAssigneeId || null,
+      taskStatus: entry.taskAssigneeId ? "pending" : null,
+      createdAt: entry.createdAt,
+      senderName: user.name,
+      senderTitle: user.title,
+      senderRole: user.role,
+      senderRoleName: user.roleName,
+      senderDeviceLabel: device.label,
+      reactions: [],
+      receipts: [],
+      replyTo: null,
+      acks: [],
+      pendingOffline: true,
+    }));
+    return [...serverChrono, ...pendingMapped];
+  }, [
+    device.id,
+    device.label,
+    items,
+    outboxEntries,
+    user.id,
+    user.name,
+    user.role,
+    user.roleName,
+    user.title,
+  ]);
+
+  const timelineUnits = useMemo(() => {
+    const units: Array<
+      | { kind: "single"; item: ItemWithSender }
+      | { kind: "album"; id: string; items: ItemWithSender[] }
+    > = [];
+    for (let i = 0; i < orderedItems.length; i++) {
+      const first = orderedItems[i];
+      const canGroup = (it: ItemWithSender) =>
+        it.itemType === "image" &&
+        Boolean(it.storageKey) &&
+        !it.pendingOffline &&
+        !it.poll &&
+        !it.allowAck &&
+        !it.taskStatus &&
+        !it.textContent;
+
+      if (canGroup(first)) {
+        const album = [first];
+        let j = i + 1;
+        while (j < orderedItems.length && album.length < 6) {
+          const next = orderedItems[j];
+          const dt =
+            new Date(next.createdAt).getTime() - new Date(first.createdAt).getTime();
+          if (
+            canGroup(next) &&
+            next.senderUserId === first.senderUserId &&
+            Math.abs(dt) <= 90_000
+          ) {
+            album.push(next);
+            j++;
+          } else {
+            break;
+          }
+        }
+        if (album.length >= 2) {
+          units.push({ kind: "album", id: album[0].id, items: album });
+          i = j - 1;
+          continue;
+        }
+      }
+      units.push({ kind: "single", item: first });
+    }
+    return units;
+  }, [orderedItems]);
+
+  const isItemDelivered = useCallback(
+    (item: ItemWithSender): boolean => {
+      if (item.pendingOffline) return false;
+      if ((item.receipts?.length || 0) > 0) return true;
+      const itemMs = new Date(item.createdAt).getTime() - 2000;
+      if (channel.scopeType === "personal") {
+        return bootstrap.myDevices.filter((d) => !d.revokedAt).length > 1;
+      }
+      if (channel.scopeType === "dm") {
+        const peer = bootstrap.staff.find(
+          (s) => s.id !== user.id && canonicalDmScopeId(user.id, s.id) === channel.scopeId
+        );
+        return Boolean(peer?.lastSeenAt && new Date(peer.lastSeenAt).getTime() >= itemMs);
+      }
+      return bootstrap.staff.some(
+        (s) =>
+          s.id !== user.id &&
+          s.status !== "revoked" &&
+          Boolean(s.lastSeenAt && new Date(s.lastSeenAt).getTime() >= itemMs)
+      );
+    },
+    [bootstrap.myDevices, bootstrap.staff, channel.scopeId, channel.scopeType, user.id]
+  );
 
   const scrollToBottom = useCallback((smooth = false) => {
     requestAnimationFrame(() => {
@@ -886,8 +1172,38 @@ export function WorkspaceApp({
   };
 
   const handleSendText = useCallback(
-    async (trimmed: string, replyToItemId?: string, allowAck?: boolean): Promise<boolean> => {
+    async (
+      trimmed: string,
+      replyToItemId?: string,
+      allowAck?: boolean,
+      opts?: { scheduledFor?: string | null; taskAssigneeId?: string | null }
+    ): Promise<boolean> => {
       if (!trimmed || sending || !canSendText) return false;
+
+      const queueOffline = async () => {
+        const entry: OutboxEntry = {
+          localId: `outbox_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          scopeType: channel.scopeType,
+          scopeId: channel.scopeId,
+          textContent: trimmed,
+          replyToItemId: replyToItemId || null,
+          allowAck: Boolean(allowAck),
+          scheduledFor: opts?.scheduledFor || null,
+          taskAssigneeId: opts?.taskAssigneeId || null,
+          createdAt: new Date().toISOString(),
+        };
+        await enqueueOutboxItem(entry);
+        setOutboxEntries((prev) => [...prev, entry]);
+        setReplyingTo(null);
+        showToast("Offline: queued (⏱) & will auto-send when back online");
+        scrollToBottom(true);
+        return true;
+      };
+
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        return queueOffline();
+      }
+
       setSending(true);
       setErrorBanner(null);
       try {
@@ -900,6 +1216,8 @@ export function WorkspaceApp({
             textContent: trimmed,
             replyToItemId,
             allowAck: Boolean(allowAck),
+            scheduledFor: opts?.scheduledFor || undefined,
+            taskAssigneeId: opts?.taskAssigneeId || undefined,
           }),
         });
         if (res.status === 401) {
@@ -922,30 +1240,53 @@ export function WorkspaceApp({
           );
           return next;
         });
+        if (opts?.scheduledFor) {
+          showToast("Circular scheduled cleanly");
+        }
         scrollToBottom(true);
         return true;
       } catch (err) {
+        if (err instanceof TypeError) {
+          return queueOffline();
+        }
         setErrorBanner(err instanceof Error ? err.message : "Failed to send message");
         return false;
       } finally {
         setSending(false);
       }
     },
-    [canSendText, channel.scopeId, channel.scopeType, hasMoreItems, onRevoked, scrollToBottom, sending]
+    [
+      canSendText,
+      channel.scopeId,
+      channel.scopeType,
+      hasMoreItems,
+      onRevoked,
+      scrollToBottom,
+      sending,
+      showToast,
+    ]
   );
 
-  const handleUploadFiles = async (files: File[]) => {
+  const handleUploadFiles = async (
+    files: File[],
+    opts?: { scheduledFor?: string | null; taskAssigneeId?: string | null }
+  ) => {
     if (files.length === 0 || !canUploadFiles) return;
     setSending(true);
     setErrorBanner(null);
+    setUploadProgress(2);
     try {
       for (let i = 0; i < files.length; i++) {
         const file = files[i];
         setUploadStatus(`Uploading ${i + 1}/${files.length}: ${file.name}`);
+        setUploadProgress(4);
         const created = await uploadAndCreateItem({
           scopeType: channel.scopeType,
           scopeId: channel.scopeId,
           file,
+          scheduledFor: opts?.scheduledFor,
+          taskAssigneeId: opts?.taskAssigneeId,
+          onProgress: (pct) => setUploadProgress(pct),
         });
         setItems((prev) => (prev.some((item) => item.id === created.id) ? prev : [created, ...prev]));
       }
@@ -956,6 +1297,7 @@ export function WorkspaceApp({
       setErrorBanner(err instanceof Error ? err.message : "Upload failed");
     } finally {
       setUploadStatus(null);
+      setUploadProgress(null);
       setSending(false);
     }
   };
@@ -985,19 +1327,77 @@ export function WorkspaceApp({
   }, []);
 
   const handleDeleteItem = useCallback(
-    async (itemId: string) => {
-      const res = await fetch(`/api/items/${itemId}`, { method: "DELETE" });
+    async (itemId: string, mode: "everyone" | "me" = "everyone") => {
+      const url = mode === "me" ? `/api/items/${itemId}?mode=me` : `/api/items/${itemId}`;
+      const res = await fetch(url, { method: "DELETE" });
       if (res.ok) {
         setItems((prev) => prev.filter((i) => i.id !== itemId));
         setSelectedIds((prev) => prev.filter((id) => id !== itemId));
-        onRefreshBootstrap().catch(() => {});
-        showToast("Deleted");
+        if (mode === "everyone") {
+          onRefreshBootstrap().catch(() => {});
+          showToast("Deleted for everyone");
+        } else {
+          showToast("Removed from your view");
+        }
       } else {
         const err = await res.json().catch(() => ({}));
         setErrorBanner(err.error || "Could not delete item");
       }
     },
     [onRefreshBootstrap, showToast]
+  );
+
+  const handleEditItem = useCallback(
+    async (itemId: string, newText: string) => {
+      const res = await fetch(`/api/items/${itemId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ textContent: newText }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { item: ItemWithSender };
+        setItems((prev) => prev.map((i) => (i.id === itemId ? data.item : i)));
+        showToast("Message edited");
+      } else {
+        const err = await res.json().catch(() => ({}));
+        setErrorBanner(err.error || "Could not edit message");
+      }
+    },
+    [showToast]
+  );
+
+  const handleSetTask = useCallback(
+    async (itemId: string, assigneeId: string | null, status: TaskStatus) => {
+      const res = await fetch(`/api/items/${itemId}/task`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ assigneeId, status }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { item: ItemWithSender };
+        setItems((prev) => prev.map((i) => (i.id === itemId ? data.item : i)));
+        showToast("Task updated");
+      } else {
+        const err = await res.json().catch(() => ({}));
+        setErrorBanner(err.error || "Could not update task");
+      }
+    },
+    [showToast]
+  );
+
+  const handleApproveItem = useCallback(
+    async (itemId: string) => {
+      const res = await fetch(`/api/items/${itemId}/approve`, { method: "POST" });
+      if (res.ok) {
+        const data = (await res.json()) as { item: ItemWithSender; stampedPdf?: boolean };
+        setItems((prev) => prev.map((i) => (i.id === itemId ? data.item : i)));
+        showToast(data.stampedPdf ? "PDF stamped & approved ✓" : "Circular approved ✓");
+      } else {
+        const err = await res.json().catch(() => ({}));
+        setErrorBanner(err.error || "Could not approve item");
+      }
+    },
+    [showToast]
   );
 
   const handleTogglePin = useCallback(
@@ -1356,6 +1756,24 @@ export function WorkspaceApp({
             )}
             <button
               type="button"
+              onClick={() => setTasksModalOpen(true)}
+              className="rounded-full p-2 text-slate-600 transition hover:bg-black/5 dark:text-[#aebac1] dark:hover:bg-white/10"
+              title="Office Tasks & Follow-Ups"
+              aria-label="Open Tasks"
+            >
+              <CheckSquare className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setStaffDirOpen(true)}
+              className="rounded-full p-2 text-slate-600 transition hover:bg-black/5 dark:text-[#aebac1] dark:hover:bg-white/10"
+              title="School Staff Directory"
+              aria-label="Open Staff Directory"
+            >
+              <Users className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
               onClick={() => setMediaDrawerOpen(true)}
               className="rounded-full p-2 text-slate-600 transition hover:bg-black/5 dark:text-[#aebac1] dark:hover:bg-white/10"
               title="Media, Docs & Links (Older files)"
@@ -1642,7 +2060,75 @@ export function WorkspaceApp({
                 </button>
               </div>
             )}
-            {orderedItems.map((item, idx) => {
+            {timelineUnits.map((unit, idx) => {
+              const firstItem = unit.kind === "album" ? unit.items[0] : unit.item;
+              const prevUnit = idx > 0 ? timelineUnits[idx - 1] : null;
+              const prevFirst = prevUnit
+                ? prevUnit.kind === "album"
+                  ? prevUnit.items[0]
+                  : prevUnit.item
+                : null;
+              const dateLabel = formatDateSeparator(firstItem.createdAt);
+              const prevDateLabel = prevFirst ? formatDateSeparator(prevFirst.createdAt) : null;
+              const showDateDivider = dateLabel !== prevDateLabel;
+
+              if (unit.kind === "album") {
+                const isMine = firstItem.senderUserId === user.id;
+                return (
+                  <div key={`album-${unit.id}`} className="space-y-2.5">
+                    {showDateDivider && (
+                      <div className="my-1 flex justify-center">
+                        <span className="rounded-full bg-white/90 px-3 py-0.5 text-[11px] font-semibold text-slate-600 shadow-2xs dark:bg-[#202c33] dark:text-[#8696a0]">
+                          {dateLabel}
+                        </span>
+                      </div>
+                    )}
+                    <div className={`flex flex-col ${isMine ? "items-end" : "items-start"}`}>
+                      <div
+                        className={`max-w-[88%] rounded-2xl p-2.5 shadow-xs sm:max-w-[72%] ${
+                          firstItem.senderRole === "admin"
+                            ? "gold-admin-bubble"
+                            : isMine
+                            ? "bg-[#d9fdd3] text-slate-900 dark:bg-[#005c4b] dark:text-white"
+                            : "bg-white text-slate-900 dark:bg-[#202c33] dark:text-slate-100"
+                        }`}
+                      >
+                        <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px] font-bold">
+                          <span>
+                            {firstItem.senderName} · {unit.items.length} Photos Album
+                          </span>
+                          <span className="text-[10px] font-normal opacity-70">
+                            {new Date(firstItem.createdAt).toLocaleTimeString([], {
+                              hour: "2-digit",
+                              minute: "2-digit",
+                            })}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          {unit.items.map((imgItem) => (
+                            <button
+                              key={imgItem.id}
+                              type="button"
+                              onClick={() => setPreviewItem(imgItem)}
+                              className="group relative overflow-hidden rounded-xl border border-black/10 dark:border-white/10"
+                              title={imgItem.fileName || "Open photo"}
+                            >
+                              <img
+                                src={`/api/files/${imgItem.id}`}
+                                alt={imgItem.fileName || "Album photo"}
+                                loading="lazy"
+                                className="h-32 w-full object-cover transition group-hover:scale-105"
+                              />
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              }
+
+              const item = unit.item;
               const isMine = item.senderUserId === user.id;
               const canDelete =
                 hasPerm("delete_any_item") || (isMine && hasPerm("delete_own_items"));
@@ -1651,10 +2137,6 @@ export function WorkspaceApp({
                 isMine ||
                 hasPerm("delete_any_item") ||
                 hasPerm("create_rooms");
-              const dateLabel = formatDateSeparator(item.createdAt);
-              const prevDateLabel =
-                idx > 0 ? formatDateSeparator(orderedItems[idx - 1].createdAt) : null;
-              const showDateDivider = dateLabel !== prevDateLabel;
 
               return (
                 <div key={item.id} className="space-y-2.5">
@@ -1669,6 +2151,9 @@ export function WorkspaceApp({
                     item={item}
                     currentUserId={user.id}
                     currentUserName={user.name}
+                    currentUserRole={user.role}
+                    staffMembers={bootstrap.staff.filter((s) => s.status !== "revoked")}
+                    isDelivered={isItemDelivered(item)}
                     canSendText={canSendText}
                     canDelete={canDelete}
                     canPin={canPinItem}
@@ -1683,6 +2168,9 @@ export function WorkspaceApp({
                     onVotePoll={handleVotePoll}
                     onToggleStar={handleToggleStar}
                     onOpenShareLink={setShareItem}
+                    onEditItem={handleEditItem}
+                    onSetTask={handleSetTask}
+                    onApproveItem={handleApproveItem}
                     onDelete={handleDeleteItem}
                     onPreview={setPreviewItem}
                     onCopied={handleCopiedToast}
@@ -1707,6 +2195,7 @@ export function WorkspaceApp({
         canUploadFiles={canUploadFiles}
         sending={sending}
         uploadStatus={uploadStatus}
+        uploadProgress={uploadProgress}
         replyingTo={replyingTo}
         showMobileBottomNavPadding={!showBackOnMobile}
         onCancelReply={() => setReplyingTo(null)}
@@ -1813,6 +2302,24 @@ export function WorkspaceApp({
             aria-label="Open Starred Vault"
           >
             <Star className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setTasksModalOpen(true)}
+            className="flex h-10 w-10 items-center justify-center rounded-xl text-slate-400 hover:bg-white/5 hover:text-[#00a884]"
+            title="Office Tasks & Follow-Ups"
+            aria-label="Open Office Tasks"
+          >
+            <CheckSquare className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setStaffDirOpen(true)}
+            className="flex h-10 w-10 items-center justify-center rounded-xl text-slate-400 hover:bg-white/5 hover:text-[#00a884]"
+            title="Staff Directory"
+            aria-label="Open Staff Directory"
+          >
+            <Users className="h-4 w-4" />
           </button>
           <button
             type="button"
@@ -2155,7 +2662,65 @@ export function WorkspaceApp({
         </div>
       )}
 
-      <PreviewModal item={previewItem} onClose={() => setPreviewItem(null)} />
+      <PreviewModal
+        item={previewItem}
+        currentUserRole={user.role}
+        onItemUpdated={(updated) => {
+          setPreviewItem(updated);
+          setItems((prev) => prev.map((i) => (i.id === updated.id ? updated : i)));
+          showToast("Official approval stamped ✓");
+        }}
+        onClose={() => setPreviewItem(null)}
+      />
+      <TasksModal
+        open={tasksModalOpen}
+        currentUserId={user.id}
+        onClose={() => setTasksModalOpen(false)}
+        onJumpToItem={(scopeType, scopeId, itemId) => {
+          let title = "Chat";
+          let subtitle = "Shared channel";
+          if (scopeType === "personal") {
+            title = "My Devices";
+            subtitle = `Synced across your ${bootstrap.myDevices.length} linked device(s)`;
+          } else if (scopeType === "room") {
+            const room = bootstrap.rooms.find((r) => r.id === scopeId);
+            if (room) {
+              title = room.name;
+              subtitle = room.description || "Shared room";
+            }
+          } else {
+            const peer = bootstrap.staff.find(
+              (s) => s.id !== user.id && canonicalDmScopeId(user.id, s.id) === scopeId
+            );
+            if (peer) {
+              title = peer.name;
+              subtitle = `${peer.title} · Direct Chat`;
+            }
+          }
+          handleJumpToItem(scopeType, scopeId, title, subtitle, itemId);
+        }}
+        onTaskUpdated={(updated) =>
+          setItems((prev) => prev.map((i) => (i.id === updated.id ? updated : i)))
+        }
+      />
+      <StaffDirectoryModal
+        open={staffDirOpen}
+        currentUserId={user.id}
+        staff={bootstrap.staff}
+        onClose={() => setStaffDirOpen(false)}
+        onStartDm={(peerId) => {
+          const peer = bootstrap.staff.find((s) => s.id === peerId);
+          if (!peer) return;
+          setChannel({
+            scopeType: "dm",
+            scopeId: canonicalDmScopeId(user.id, peer.id),
+            title: peer.name,
+            subtitle: `${peer.title} · Direct Chat`,
+          });
+          setNavTab("rooms");
+          setMobileChatOpen(true);
+        }}
+      />
       <GlobalSearchModal
         open={globalSearchOpen}
         bootstrap={bootstrap}

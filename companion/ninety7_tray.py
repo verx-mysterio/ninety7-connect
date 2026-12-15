@@ -78,13 +78,17 @@ def write_clipboard_text(text: str) -> None:
 
 
 def build_tray_icon() -> Image.Image:
+    ico_path = Path(__file__).resolve().parent / "ninety7_icon.ico"
+    if ico_path.exists():
+        try:
+            return Image.open(ico_path).convert("RGBA").resize((64, 64))
+        except Exception:
+            pass
     img = Image.new("RGBA", (64, 64), (0, 168, 132, 255))
     draw = ImageDraw.Draw(img)
-    draw.rounded_rectangle((10, 14, 54, 42), radius=10, fill=(255, 255, 255, 245))
-    draw.ellipse((20, 25, 26, 31), fill=(0, 128, 105, 255))
-    draw.ellipse((30, 25, 36, 31), fill=(0, 128, 105, 255))
-    draw.ellipse((40, 25, 46, 31), fill=(0, 128, 105, 255))
-    draw.rounded_rectangle((16, 48, 48, 54), radius=3, fill=(255, 255, 255, 220))
+    draw.rounded_rectangle((4, 4, 60, 60), radius=14, fill=(0, 128, 105, 255))
+    draw.ellipse((44, 10, 54, 20), fill=(250, 204, 21, 255))
+    draw.rounded_rectangle((16, 48, 48, 54), radius=3, fill=(250, 204, 21, 255))
     return img
 
 

@@ -342,12 +342,16 @@ export function ChannelMediaDrawer({
                         </div>
                       </div>
                       <div className="flex shrink-0 items-center gap-1">
-                        {item.itemType === "pdf" && (
+                        {(item.itemType === "pdf" ||
+                          /\.(pdf|xlsx|csv|tsv|txt|log|json)$/i.test(item.fileName || "") ||
+                          Boolean(item.mimeType?.startsWith("text/")) ||
+                          Boolean(item.mimeType?.includes("spreadsheetml")) ||
+                          Boolean(item.mimeType?.includes("csv"))) && (
                           <button
                             type="button"
                             onClick={() => onPreviewItem(item)}
                             className="rounded-lg border border-slate-200 bg-white p-1.5 text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-[#111b21] dark:text-slate-200"
-                            title="View PDF"
+                            title="Preview document"
                           >
                             <Eye className="h-3.5 w-3.5" />
                           </button>

@@ -3,11 +3,11 @@
 import {
   CheckCircle2,
   Download,
+  ExternalLink,
   Laptop,
   Monitor,
   Share2,
   Smartphone,
-  Sparkles,
   X,
 } from "lucide-react";
 
@@ -42,9 +42,11 @@ export function AppsDownloadModal({
       >
         <div className="flex items-center justify-between border-b border-slate-100 bg-[#f0f2f5] px-6 py-4 dark:border-slate-700/70 dark:bg-[#111b21]">
           <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-[#00a884] text-white shadow-sm">
-              <Sparkles className="h-5 w-5" />
-            </div>
+            <img
+              src="/icon-192.png"
+              alt="Ninety7 Connect"
+              className="h-10 w-10 rounded-2xl shadow-sm"
+            />
             <div>
               <h2 className="text-base font-bold text-slate-900 dark:text-white">
                 Windows & Mobile Apps
@@ -171,6 +173,28 @@ export function AppsDownloadModal({
               Open in <strong>Safari</strong> → tap the <strong>Share (↑)</strong> icon at the bottom →
               tap <strong>&ldquo;Add to Home Screen&rdquo;</strong>. Launches full-screen and stays logged in.
             </p>
+          </div>
+
+          <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-700/70 dark:bg-[#111b21]">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                  Standalone Installer Packages (.EXE & .APK)
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-600 dark:text-[#aebac1]">
+                  Compiled automatically with the official Ninety7 Connect 97 brand icon via GitHub Actions.
+                </p>
+              </div>
+              <a
+                href="https://github.com/verx-mysterio/ninety7-connect/releases"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#202c33] dark:text-slate-100"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                GitHub Releases
+              </a>
+            </div>
           </div>
         </div>
       </div>

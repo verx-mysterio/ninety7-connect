@@ -13,6 +13,7 @@ export async function POST(req: Request) {
     fileName?: string;
     fileSize?: number;
     mimeType?: string;
+    fileHash?: string;
   };
 
   const scopeType = body.scopeType || "personal";
@@ -20,6 +21,7 @@ export async function POST(req: Request) {
   const fileName = (body.fileName || "").trim();
   const fileSize = Number(body.fileSize || 0);
   const mimeType = body.mimeType || "application/octet-stream";
+  const fileHash = typeof body.fileHash === "string" ? body.fileHash.trim().toLowerCase() : "";
 
   if (!fileName) {
     return NextResponse.json({ error: "fileName is required." }, { status: 400 });
@@ -46,6 +48,16 @@ export async function POST(req: Request) {
   );
   if (!allowed) {
     return NextResponse.json({ error: "Access denied to this channel." }, { status: 403 });
+  }
+
+  if (/^[a-f0-9]{64}$/.test(fileHash)) {
+    const existingStorageKey = await store.findStorageKeyByHash(fileHash);
+    if (existingStorageKey) {
+      return NextResponse.json({
+        mode: "deduplicated",
+        storageKey: existingStorageKey,
+      });
+    }
   }
 
   const target = await store.createUploadTarget({

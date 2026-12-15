@@ -1,4 +1,4 @@
-const CACHE_NAME = "ninety7-connect-v3";
+const CACHE_NAME = "ninety7-connect-v4";
 const SHARE_DB_NAME = "ninety7-share-inbox";
 const SHARE_STORE = "pending";
 
@@ -6,7 +6,17 @@ self.addEventListener("install", (event) => {
   self.skipWaiting();
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) =>
-      cache.addAll(["/icon.svg", "/icon-192.png", "/icon-512.png", "/manifest.webmanifest"]).catch(() => {})
+      cache
+        .addAll([
+          "/icon.svg",
+          "/icon-192.png",
+          "/icon-512.png",
+          "/icon-maskable-512.png",
+          "/apple-touch-icon.png",
+          "/favicon.ico",
+          "/manifest.webmanifest",
+        ])
+        .catch(() => {})
     )
   );
 });

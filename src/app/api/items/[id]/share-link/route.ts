@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { requireSession } from "@/lib/auth/guards";
+import { sha256 } from "@/lib/crypto";
 import { getStore } from "@/lib/store";
 
 export async function POST(
@@ -10,8 +11,13 @@ export async function POST(
   if ("error" in auth) return auth.error;
 
   const { id } = await context.params;
-  const body = (await req.json().catch(() => ({}))) as { expiresInHours?: number };
+  const body = (await req.json().catch(() => ({}))) as {
+    expiresInHours?: number;
+    passcode?: string;
+  };
   const expiresInHours = Math.min(Math.max(Number(body.expiresInHours || 24), 1), 24 * 30);
+  const cleanPasscode = typeof body.passcode === "string" ? body.passcode.trim() : "";
+  const passcodeHash = cleanPasscode ? sha256(cleanPasscode) : null;
 
   const store = getStore();
   const item = await store.getItemById(id);
@@ -33,6 +39,7 @@ export async function POST(
     itemId: id,
     createdBy: auth.session.user.id,
     expiresInHours,
+    passcodeHash,
   });
 
   await store.addAuditLog({
@@ -40,7 +47,7 @@ export async function POST(
     actorName: auth.session.user.name,
     action: "share_link_created",
     targetLabel: item.fileName || item.textContent?.slice(0, 40) || "item",
-    details: `Expires in ${expiresInHours}h`,
+    details: `Expires in ${expiresInHours}h${passcodeHash ? " · Passcode protected" : ""}`,
   });
 
   return NextResponse.json({ link });

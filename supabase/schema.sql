@@ -107,6 +107,14 @@ create table if not exists items (
   forwarded_from_name text,
   allow_ack boolean not null default false,
   poll_data jsonb,
+  file_hash text,
+  edited_at timestamptz,
+  scheduled_for timestamptz,
+  task_assignee_id text,
+  task_status text,
+  task_due_at timestamptz,
+  approved_by text,
+  approved_at timestamptz,
   created_at timestamptz not null default now()
 );
 
@@ -117,6 +125,16 @@ alter table items add column if not exists reply_to_item_id text;
 alter table items add column if not exists forwarded_from_name text;
 alter table items add column if not exists allow_ack boolean not null default false;
 alter table items add column if not exists poll_data jsonb;
+alter table items add column if not exists file_hash text;
+alter table items add column if not exists edited_at timestamptz;
+alter table items add column if not exists scheduled_for timestamptz;
+alter table items add column if not exists task_assignee_id text;
+alter table items add column if not exists task_status text;
+alter table items add column if not exists task_due_at timestamptz;
+alter table items add column if not exists approved_by text;
+alter table items add column if not exists approved_at timestamptz;
+
+create index if not exists idx_items_file_hash on items(file_hash);
 
 create index if not exists idx_items_scope_created on items(scope_type, scope_id, created_at desc);
 
@@ -203,11 +221,21 @@ create table if not exists share_links (
   token text not null unique,
   item_id text not null references items(id) on delete cascade,
   created_by text not null references users(id) on delete cascade,
+  passcode_hash text,
   expires_at timestamptz not null,
   created_at timestamptz not null default now()
 );
 
+alter table share_links add column if not exists passcode_hash text;
+
 create index if not exists idx_share_links_token on share_links(token);
+
+create table if not exists item_hides (
+  item_id text not null references items(id) on delete cascade,
+  user_id text not null references users(id) on delete cascade,
+  hidden_at timestamptz not null default now(),
+  primary key (item_id, user_id)
+);
 
 -- Ensure service_role has full access and keep tables private from public anon access
 grant usage on schema public to service_role;

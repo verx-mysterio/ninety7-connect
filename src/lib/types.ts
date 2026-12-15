@@ -5,6 +5,7 @@ export type UserStatus = "active" | "revoked";
 export type ScopeType = "personal" | "room" | "dm";
 export type ItemType = "text" | "image" | "video" | "audio" | "pdf" | "file";
 export type InviteKind = "join_user" | "link_device";
+export type TaskStatus = "pending" | "in_progress" | "done";
 
 export interface CustomRole {
   id: string;
@@ -119,6 +120,7 @@ export interface ShareLinkRecord {
   token: string;
   itemId: string;
   createdBy: string;
+  hasPasscode?: boolean;
   expiresAt: string;
   createdAt: string;
 }
@@ -135,12 +137,20 @@ export interface Item {
   fileSize: number | null;
   mimeType: string | null;
   storageKey: string | null;
+  fileHash?: string | null;
   pinnedAt: string | null;
   pinnedBy: string | null;
   replyToItemId: string | null;
   forwardedFromName: string | null;
   allowAck?: boolean;
   poll?: PollData | null;
+  editedAt?: string | null;
+  scheduledFor?: string | null;
+  taskAssigneeId?: string | null;
+  taskStatus?: TaskStatus | null;
+  taskDueAt?: string | null;
+  approvedBy?: string | null;
+  approvedAt?: string | null;
   createdAt: string;
 }
 
@@ -155,6 +165,9 @@ export interface ItemWithSender extends Item {
   replyTo: ReplyPreview | null;
   acks: ItemAck[];
   starredByMe?: boolean;
+  taskAssigneeName?: string | null;
+  approvedByName?: string | null;
+  pendingOffline?: boolean;
 }
 
 export interface StorageUsage {
@@ -255,6 +268,33 @@ export type RealtimeEvent =
       userName: string;
       scopeType: ScopeType;
       scopeId: string;
+    }
+  | {
+      type: "item:edited";
+      itemId: string;
+      scopeType: ScopeType;
+      scopeId: string;
+      textContent: string;
+      editedAt: string;
+    }
+  | {
+      type: "item:task";
+      itemId: string;
+      scopeType: ScopeType;
+      scopeId: string;
+      taskAssigneeId: string | null;
+      taskAssigneeName: string | null;
+      taskStatus: TaskStatus | null;
+      taskDueAt: string | null;
+    }
+  | {
+      type: "item:approved";
+      itemId: string;
+      scopeType: ScopeType;
+      scopeId: string;
+      approvedBy: string;
+      approvedByName: string;
+      approvedAt: string;
     }
   | { type: "item:deleted"; itemId: string; scopeType: ScopeType; scopeId: string }
   | { type: "device:revoked"; deviceId: string; userId: string }

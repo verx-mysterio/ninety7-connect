@@ -1,9 +1,12 @@
 "use client";
 
 import {
+  CalendarClock,
   Check,
   CheckCheck,
   CheckCircle2,
+  CheckSquare,
+  Clock,
   Copy,
   Crown,
   Download,
@@ -16,16 +19,18 @@ import {
   Forward,
   Image as ImageIcon,
   Pause,
+  Pencil,
   Pin,
   Play,
   Reply,
   Share2,
+  ShieldCheck,
   Star,
   Trash2,
   Volume2,
 } from "lucide-react";
 import { memo, useMemo, useRef, useState } from "react";
-import type { ItemWithSender } from "@/lib/types";
+import type { ItemWithSender, Role, TaskStatus } from "@/lib/types";
 import { extractUrls, formatBytes } from "@/lib/utils";
 
 function renderMentionText(text: string, myName: string) {
@@ -151,6 +156,9 @@ export interface ChatMessageRowProps {
   item: ItemWithSender;
   currentUserId: string;
   currentUserName: string;
+  currentUserRole?: Role;
+  staffMembers?: Array<{ id: string; name: string }>;
+  isDelivered?: boolean;
   canSendText: boolean;
   canDelete: boolean;
   canPin: boolean;
@@ -165,7 +173,10 @@ export interface ChatMessageRowProps {
   onVotePoll: (itemId: string, optionId: string) => void;
   onToggleStar: (itemId: string) => void;
   onOpenShareLink: (item: ItemWithSender) => void;
-  onDelete: (itemId: string) => void;
+  onEditItem?: (itemId: string, newText: string) => Promise<void> | void;
+  onSetTask?: (itemId: string, assigneeId: string | null, status: TaskStatus) => void;
+  onApproveItem?: (itemId: string) => void;
+  onDelete: (itemId: string, mode?: "everyone" | "me") => void;
   onPreview: (item: ItemWithSender) => void;
   onCopied?: () => void;
 }
@@ -174,6 +185,9 @@ function ChatMessageRowInner({
   item,
   currentUserId,
   currentUserName,
+  currentUserRole = "staff",
+  staffMembers = [],
+  isDelivered = false,
   canSendText,
   canDelete,
   canPin,
@@ -188,6 +202,9 @@ function ChatMessageRowInner({
   onVotePoll,
   onToggleStar,
   onOpenShareLink,
+  onEditItem,
+  onSetTask,
+  onApproveItem,
   onDelete,
   onPreview,
   onCopied,
@@ -195,11 +212,46 @@ function ChatMessageRowInner({
   const [copied, setCopied] = useState(false);
   const [receiptsExpanded, setReceiptsExpanded] = useState(false);
   const [acksExpanded, setAcksExpanded] = useState(false);
+  const [isEditing, setIsEditing] = useState(false);
+  const [editDraft, setEditDraft] = useState(item.textContent || "");
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [confirmDeleteMenu, setConfirmDeleteMenu] = useState(false);
+  const [taskMenuOpen, setTaskMenuOpen] = useState(false);
+  const [swipeOffset, setSwipeOffset] = useState(0);
+  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
 
   const isMine = item.senderUserId === currentUserId;
   const isSenderAdmin = item.senderRole === "admin";
   const fileUrl = `/api/files/${item.id}`;
   const downloadUrl = `/api/files/${item.id}?download=1`;
+  const isScheduledFuture = Boolean(
+    item.scheduledFor && new Date(item.scheduledFor).getTime() > Date.now()
+  );
+  const canEdit =
+    !item.pendingOffline &&
+    !item.poll &&
+    Boolean(item.textContent) &&
+    Boolean(onEditItem) &&
+    (currentUserRole === "admin" ||
+      (isMine && Date.now() - new Date(item.createdAt).getTime() <= 15 * 60_000));
+
+  const saveEdit = async () => {
+    const clean = editDraft.trim();
+    if (!clean || !onEditItem || savingEdit) return;
+    setSavingEdit(true);
+    try {
+      await onEditItem(item.id, clean);
+      setIsEditing(false);
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  const nextTaskStatus = (cur: TaskStatus | null | undefined): TaskStatus => {
+    if (!cur || cur === "pending") return "in_progress";
+    if (cur === "in_progress") return "done";
+    return "pending";
+  };
 
   const urls = useMemo(
     () => (item.textContent ? extractUrls(item.textContent) : []),
@@ -242,9 +294,43 @@ function ChatMessageRowInner({
   return (
     <div
       id={`item-${item.id}`}
-      className={`flex flex-col ${isMine ? "items-end" : "items-start"}`}
+      className={`relative flex flex-col ${isMine ? "items-end" : "items-start"}`}
+      onTouchStart={(e) => {
+        if (!canSendText || item.pendingOffline) return;
+        const t = e.touches[0];
+        touchStartRef.current = { x: t.clientX, y: t.clientY };
+      }}
+      onTouchMove={(e) => {
+        if (!touchStartRef.current) return;
+        const t = e.touches[0];
+        const dx = t.clientX - touchStartRef.current.x;
+        const dy = Math.abs(t.clientY - touchStartRef.current.y);
+        if (dx > 12 && dy < 32) {
+          setSwipeOffset(Math.min(64, dx));
+        }
+      }}
+      onTouchEnd={() => {
+        if (swipeOffset >= 44 && canSendText && !item.pendingOffline) {
+          onReply(item);
+        }
+        touchStartRef.current = null;
+        setSwipeOffset(0);
+      }}
     >
+      {swipeOffset > 14 && (
+        <div
+          className="pointer-events-none absolute top-1/2 left-2 -translate-y-1/2 rounded-full bg-[#00a884] p-1.5 text-white shadow-sm"
+          style={{ opacity: Math.min(1, swipeOffset / 44) }}
+        >
+          <Reply className="h-3.5 w-3.5" />
+        </div>
+      )}
       <div
+        style={
+          swipeOffset > 0
+            ? { transform: `translateX(${swipeOffset}px)`, transition: "none" }
+            : { transition: "transform 160ms ease-out" }
+        }
         className={`group relative max-w-[88%] rounded-2xl px-3.5 py-2.5 shadow-xs sm:max-w-[74%] ${bubbleClass} ${
           hasAnySuperFire ? "super-fire-bubble" : ""
         }`}
@@ -294,7 +380,20 @@ function ChatMessageRowInner({
                 Forwarded ({item.forwardedFromName})
               </span>
             )}
+            {isScheduledFuture && item.scheduledFor && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/20 px-2 py-0.5 text-[9.5px] font-bold text-amber-800 dark:text-amber-200">
+                <CalendarClock className="h-2.5 w-2.5" />
+                Scheduled {new Date(item.scheduledFor).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}
+              </span>
+            )}
+            {item.approvedAt && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-600 px-2 py-0.5 text-[9.5px] font-bold text-white shadow-2xs">
+                <ShieldCheck className="h-2.5 w-2.5" />
+                Approved{item.approvedByName ? ` · ${item.approvedByName}` : ""}
+              </span>
+            )}
           </div>
+          {!item.pendingOffline && (
           <div className="flex items-center gap-0.5">
             {canSendText && (
               <button
@@ -316,6 +415,19 @@ function ChatMessageRowInner({
             >
               <Forward className="h-3 w-3" />
             </button>
+            {onSetTask && (
+              <button
+                type="button"
+                onClick={() => setTaskMenuOpen((v) => !v)}
+                className={`rounded-md p-1 transition hover:bg-black/10 dark:hover:bg-white/10 ${
+                  item.taskStatus ? "text-emerald-700 opacity-100 dark:text-emerald-300" : "opacity-65 hover:opacity-100"
+                }`}
+                title="Assign Office Task / Follow-Up"
+                aria-label="Assign Task"
+              >
+                <CheckSquare className="h-3 w-3" />
+              </button>
+            )}
             <button
               type="button"
               onClick={() => onToggleStar(item.id)}
@@ -349,6 +461,31 @@ function ChatMessageRowInner({
                 <Pin className="h-3 w-3" />
               </button>
             )}
+            {canEdit && (
+              <button
+                type="button"
+                onClick={() => {
+                  setEditDraft(item.textContent || "");
+                  setIsEditing((v) => !v);
+                }}
+                className="rounded-md p-1 opacity-65 transition hover:bg-black/10 hover:opacity-100 dark:hover:bg-white/10"
+                title="Edit message (within 15 min)"
+                aria-label="Edit message"
+              >
+                <Pencil className="h-3 w-3" />
+              </button>
+            )}
+            {currentUserRole === "admin" && !item.approvedAt && item.itemType === "pdf" && onApproveItem && (
+              <button
+                type="button"
+                onClick={() => onApproveItem(item.id)}
+                className="rounded-md p-1 text-emerald-700 opacity-85 transition hover:bg-emerald-500/15 hover:opacity-100 dark:text-emerald-300"
+                title="Approve & Stamp PDF"
+                aria-label="Approve PDF"
+              >
+                <ShieldCheck className="h-3.5 w-3.5" />
+              </button>
+            )}
             {item.textContent && (
               <button
                 type="button"
@@ -367,18 +504,92 @@ function ChatMessageRowInner({
                 )}
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => setConfirmDeleteMenu((v) => !v)}
+              className="rounded-md p-0.5 opacity-60 transition hover:bg-rose-500/15 hover:text-rose-600 hover:opacity-100 dark:hover:text-rose-400"
+              title="Delete options"
+              aria-label="Delete"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          )}
+        </div>
+
+        {confirmDeleteMenu && (
+          <div className="mb-2 flex flex-wrap items-center justify-end gap-1.5 rounded-xl border border-rose-300/60 bg-rose-50/90 px-2.5 py-1.5 text-[11px] dark:border-rose-900/50 dark:bg-rose-950/50">
+            <span className="mr-auto font-semibold text-rose-800 dark:text-rose-200">
+              Delete?
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setConfirmDeleteMenu(false);
+                onDelete(item.id, "me");
+              }}
+              className="rounded-lg bg-white px-2 py-0.5 font-semibold text-slate-700 shadow-2xs hover:bg-slate-100 dark:bg-slate-800 dark:text-slate-100"
+            >
+              For Me
+            </button>
             {canDelete && (
               <button
                 type="button"
-                onClick={() => onDelete(item.id)}
-                className="rounded-md p-0.5 opacity-60 transition hover:bg-rose-500/15 hover:text-rose-600 hover:opacity-100 dark:hover:text-rose-400"
-                title="Delete"
+                onClick={() => {
+                  setConfirmDeleteMenu(false);
+                  onDelete(item.id, "everyone");
+                }}
+                className="rounded-lg bg-rose-600 px-2 py-0.5 font-semibold text-white hover:bg-rose-500"
               >
-                <Trash2 className="h-3.5 w-3.5" />
+                For Everyone
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => setConfirmDeleteMenu(false)}
+              className="px-1.5 py-0.5 text-slate-500 hover:text-slate-700 dark:text-slate-300"
+            >
+              Cancel
+            </button>
           </div>
-        </div>
+        )}
+
+        {taskMenuOpen && onSetTask && (
+          <div className="mb-2 flex flex-wrap items-center gap-1.5 rounded-xl border border-emerald-300/60 bg-emerald-50/90 px-2.5 py-1.5 text-[11px] dark:border-emerald-900/40 dark:bg-[#111b21]">
+            <select
+              defaultValue={item.taskAssigneeId || ""}
+              onChange={(e) => {
+                onSetTask(item.id, e.target.value || null, item.taskStatus || "pending");
+                setTaskMenuOpen(false);
+              }}
+              className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-800 dark:border-slate-700 dark:bg-[#202c33] dark:text-white"
+            >
+              <option value="">Assign office staff...</option>
+              {staffMembers.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.name}
+                </option>
+              ))}
+            </select>
+            {(["pending", "in_progress", "done"] as TaskStatus[]).map((st) => (
+              <button
+                key={st}
+                type="button"
+                onClick={() => {
+                  onSetTask(item.id, item.taskAssigneeId || currentUserId, st);
+                  setTaskMenuOpen(false);
+                }}
+                className={`rounded-lg px-2 py-0.5 font-semibold capitalize ${
+                  item.taskStatus === st
+                    ? "bg-[#00a884] text-white"
+                    : "bg-white text-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                }`}
+              >
+                {st.replace("_", " ")}
+              </button>
+            ))}
+          </div>
+        )}
 
         {item.replyTo && (
           <button
@@ -488,7 +699,11 @@ function ChatMessageRowInner({
               </div>
             </div>
             <div className="flex shrink-0 items-center gap-1.5">
-              {item.itemType === "pdf" && (
+              {(item.itemType === "pdf" ||
+                /\.(pdf|xlsx|csv|tsv|txt|log|json)$/i.test(item.fileName || "") ||
+                Boolean(item.mimeType?.startsWith("text/")) ||
+                Boolean(item.mimeType?.includes("spreadsheetml")) ||
+                Boolean(item.mimeType?.includes("csv"))) && (
                 <button
                   type="button"
                   onClick={() => onPreview(item)}
@@ -509,27 +724,88 @@ function ChatMessageRowInner({
           </div>
         )}
 
-        {item.textContent && (
-          <div>
-            <p className="whitespace-pre-wrap break-words text-[13.5px] leading-relaxed">
-              {renderMentionText(item.textContent, currentUserName)}
-            </p>
-            {urls.length > 0 && (
-              <div className="mt-1.5 flex flex-wrap gap-1.5">
-                {urls.map((u) => (
-                  <a
-                    key={u}
-                    href={u}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 rounded-lg bg-black/5 px-2 py-0.5 text-[11px] font-medium text-[#027eb5] hover:underline dark:bg-black/20 dark:text-[#53bdeb]"
-                  >
-                    <ExternalLink className="h-3 w-3" />
-                    <span className="max-w-[220px] truncate">{u}</span>
-                  </a>
-                ))}
-              </div>
-            )}
+        {isEditing ? (
+          <div className="space-y-1.5">
+            <textarea
+              rows={2}
+              value={editDraft}
+              onChange={(e) => setEditDraft(e.target.value)}
+              className="w-full rounded-xl border border-[#00a884]/60 bg-white/90 px-2.5 py-1.5 text-[13px] text-slate-900 outline-none dark:bg-[#111b21] dark:text-white"
+            />
+            <div className="flex justify-end gap-1.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setIsEditing(false)}
+                className="rounded-lg bg-black/10 px-2.5 py-1 font-medium dark:bg-white/10"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={savingEdit || !editDraft.trim()}
+                onClick={saveEdit}
+                className="rounded-lg bg-[#00a884] px-2.5 py-1 font-semibold text-white hover:bg-[#008f6f] disabled:opacity-50"
+              >
+                {savingEdit ? "Saving..." : "Save Edit"}
+              </button>
+            </div>
+          </div>
+        ) : (
+          item.textContent && (
+            <div>
+              <p className="whitespace-pre-wrap break-words text-[13.5px] leading-relaxed">
+                {renderMentionText(item.textContent, currentUserName)}
+              </p>
+              {urls.length > 0 && (
+                <div className="mt-1.5 flex flex-wrap gap-1.5">
+                  {urls.map((u) => (
+                    <a
+                      key={u}
+                      href={u}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 rounded-lg bg-black/5 px-2 py-0.5 text-[11px] font-medium text-[#027eb5] hover:underline dark:bg-black/20 dark:text-[#53bdeb]"
+                    >
+                      <ExternalLink className="h-3 w-3" />
+                      <span className="max-w-[220px] truncate">{u}</span>
+                    </a>
+                  ))}
+                </div>
+              )}
+            </div>
+          )
+        )}
+
+        {item.taskStatus && (
+          <div className="mt-2 flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() =>
+                onSetTask?.(
+                  item.id,
+                  item.taskAssigneeId || currentUserId,
+                  nextTaskStatus(item.taskStatus)
+                )
+              }
+              title="Tap to cycle task status"
+              className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1 text-[11px] font-bold transition ${
+                item.taskStatus === "done"
+                  ? "bg-emerald-600 text-white"
+                  : item.taskStatus === "in_progress"
+                  ? "bg-amber-500 text-amber-950"
+                  : "border border-slate-300 bg-white/80 text-slate-800 dark:border-slate-600 dark:bg-black/25 dark:text-slate-100"
+              }`}
+            >
+              <CheckSquare className="h-3 w-3" />
+              <span>
+                Task{item.taskAssigneeName ? `: ${item.taskAssigneeName}` : ""} ·{" "}
+                {item.taskStatus === "in_progress"
+                  ? "In Progress"
+                  : item.taskStatus === "done"
+                  ? "Done ✓"
+                  : "Pending"}
+              </span>
+            </button>
           </div>
         )}
 
@@ -676,6 +952,7 @@ function ChatMessageRowInner({
                 )}
               </button>
             )}
+            {item.editedAt && <span className="italic opacity-75">edited</span>}
             <span>
               {new Date(item.createdAt).toLocaleTimeString([], {
                 hour: "2-digit",
@@ -683,10 +960,22 @@ function ChatMessageRowInner({
               })}
             </span>
             {isMine && (
-              seenCount > 0 ? (
-                <CheckCheck className="h-3.5 w-3.5 text-[#027eb5] dark:text-[#53bdeb]" aria-label="Seen" />
+              item.pendingOffline ? (
+                <Clock className="h-3.5 w-3.5 opacity-65" aria-label="Queued offline" />
+              ) : seenCount > 0 ? (
+                <CheckCheck
+                  className={`h-3.5 w-3.5 ${
+                    isSenderAdmin ? "text-[#0369a1]" : "text-[#027eb5] dark:text-[#53bdeb]"
+                  }`}
+                  aria-label="Seen (Double Blue Tick)"
+                />
+              ) : isDelivered ? (
+                <CheckCheck
+                  className="h-3.5 w-3.5 opacity-60"
+                  aria-label="Delivered (Double Grey Tick)"
+                />
               ) : (
-                <Check className="h-3.5 w-3.5 opacity-60" aria-label="Sent" />
+                <Check className="h-3.5 w-3.5 opacity-60" aria-label="Sent (Single Tick)" />
               )
             )}
           </div>

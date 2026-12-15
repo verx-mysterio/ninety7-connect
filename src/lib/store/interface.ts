@@ -18,6 +18,7 @@ import type {
   ShareLinkRecord,
   StaffWithDevices,
   StorageUsage,
+  TaskStatus,
   User,
   Workspace,
 } from "@/lib/types";
@@ -53,11 +54,16 @@ export interface CreateItemParams {
   fileSize?: number | null;
   mimeType?: string | null;
   storageKey?: string | null;
+  fileHash?: string | null;
   replyToItemId?: string | null;
   forwardedFromName?: string | null;
   allowAck?: boolean;
   pollQuestion?: string | null;
   pollOptions?: string[];
+  scheduledFor?: string | null;
+  taskAssigneeId?: string | null;
+  taskStatus?: TaskStatus | null;
+  taskDueAt?: string | null;
 }
 
 export interface DataStore {
@@ -191,11 +197,13 @@ export interface DataStore {
     itemId: string;
     createdBy: string;
     expiresInHours: number;
+    passcodeHash?: string | null;
   }): Promise<ShareLinkRecord>;
   getShareLinkByToken(token: string): Promise<{
     link: ShareLinkRecord;
     item: ItemWithSender;
     schoolName: string;
+    passcodeHash?: string | null;
   } | null>;
   searchAllScopes(params: {
     userId: string;
@@ -203,6 +211,25 @@ export interface DataStore {
     query: string;
     limit?: number;
   }): Promise<ItemWithSender[]>;
+  findStorageKeyByHash(fileHash: string): Promise<string | null>;
+  editItemText(params: {
+    itemId: string;
+    userId: string;
+    textContent: string;
+  }): Promise<ItemWithSender | null>;
+  hideItemForUser(itemId: string, userId: string): Promise<boolean>;
+  setItemTask(params: {
+    itemId: string;
+    taskAssigneeId?: string | null;
+    taskStatus?: TaskStatus | null;
+    taskDueAt?: string | null;
+  }): Promise<ItemWithSender | null>;
+  listTasksForUser(userId: string, role: Role): Promise<ItemWithSender[]>;
+  markItemApproved(
+    itemId: string,
+    approverUserId: string,
+    opts?: { newStorageKey?: string | null; newFileSize?: number | null }
+  ): Promise<ItemWithSender | null>;
   listRoomItemsForExport(roomId: string): Promise<ItemWithSender[]>;
 
   markItemsSeen(itemIds: string[], userId: string): Promise<void>;

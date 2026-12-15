@@ -2,8 +2,10 @@
 
 import {
   BarChart3,
+  CalendarClock,
   Camera,
   CheckCircle2,
+  CheckSquare,
   ClipboardPaste,
   FolderUp,
   Loader2,
@@ -31,11 +33,20 @@ interface ComposerBarProps {
   canUploadFiles: boolean;
   sending: boolean;
   uploadStatus: string | null;
+  uploadProgress?: number | null;
   replyingTo: ItemWithSender | null;
   showMobileBottomNavPadding: boolean;
   onCancelReply: () => void;
-  onSendText: (text: string, replyToItemId?: string, allowAck?: boolean) => Promise<boolean>;
-  onUploadFiles: (files: File[]) => Promise<void>;
+  onSendText: (
+    text: string,
+    replyToItemId?: string,
+    allowAck?: boolean,
+    opts?: { scheduledFor?: string | null; taskAssigneeId?: string | null }
+  ) => Promise<boolean>;
+  onUploadFiles: (
+    files: File[],
+    opts?: { scheduledFor?: string | null; taskAssigneeId?: string | null }
+  ) => Promise<void>;
   onOpenScanModal: () => void;
   onOpenPollModal: () => void;
   onTyping: () => void;
@@ -53,6 +64,7 @@ export function ComposerBar({
   canUploadFiles,
   sending,
   uploadStatus,
+  uploadProgress,
   replyingTo,
   showMobileBottomNavPadding,
   onCancelReply,
@@ -66,6 +78,10 @@ export function ComposerBar({
   const [composerText, setComposerText] = useState("");
   const [allowAck, setAllowAck] = useState(false);
   const [compressPhotos, setCompressPhotos] = useState(true);
+  const [scheduleOpen, setScheduleOpen] = useState(false);
+  const [scheduledFor, setScheduledFor] = useState("");
+  const [taskMenuOpen, setTaskMenuOpen] = useState(false);
+  const [taskAssigneeId, setTaskAssigneeId] = useState("");
   const [recordingVoice, setRecordingVoice] = useState(false);
   const [voiceSeconds, setVoiceSeconds] = useState(0);
 
@@ -115,20 +131,33 @@ export function ComposerBar({
     );
   };
 
+  const currentOpts = () => ({
+    scheduledFor: scheduleOpen && scheduledFor ? new Date(scheduledFor).toISOString() : null,
+    taskAssigneeId: taskAssigneeId || null,
+  });
+
   const prepareAndUpload = async (rawFiles: File[]) => {
     const processed = await Promise.all(
       rawFiles.map((f) => compressImageIfNeeded(f, compressPhotos))
     );
-    await onUploadFiles(processed);
+    await onUploadFiles(processed, currentOpts());
+    setScheduledFor("");
+    setScheduleOpen(false);
+    setTaskAssigneeId("");
+    setTaskMenuOpen(false);
   };
 
   const handleSubmit = async () => {
     const trimmed = composerText.trim();
     if (!trimmed || sending || !canSendText) return;
-    const ok = await onSendText(trimmed, replyingTo?.id, allowAck);
+    const ok = await onSendText(trimmed, replyingTo?.id, allowAck, currentOpts());
     if (ok) {
       setComposerText("");
       setAllowAck(false);
+      setScheduledFor("");
+      setScheduleOpen(false);
+      setTaskAssigneeId("");
+      setTaskMenuOpen(false);
     }
   };
 
@@ -259,9 +288,61 @@ export function ComposerBar({
         ) : (
           <>
             {uploadStatus && (
-              <div className="mb-2 flex items-center gap-2 rounded-xl bg-white px-3 py-1.5 text-xs font-medium text-[#008069] shadow-2xs dark:bg-[#111b21] dark:text-[#00a884]">
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                {uploadStatus}
+              <div className="mb-2 space-y-1.5 rounded-xl bg-white px-3 py-2 text-xs font-medium text-[#008069] shadow-2xs dark:bg-[#111b21] dark:text-[#00a884]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-2">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    {uploadStatus}
+                  </span>
+                  {typeof uploadProgress === "number" && (
+                    <span className="font-mono text-[11px] font-bold">{uploadProgress}%</span>
+                  )}
+                </div>
+                {typeof uploadProgress === "number" && (
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-emerald-100 dark:bg-emerald-950/60">
+                    <div
+                      className="h-full rounded-full bg-[#00a884] transition-all duration-150"
+                      style={{ width: `${Math.min(100, Math.max(4, uploadProgress))}%` }}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+
+            {(scheduleOpen || taskMenuOpen) && (
+              <div className="mb-2 flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-[#111b21]">
+                {scheduleOpen && (
+                  <label className="flex items-center gap-1.5 font-medium text-slate-700 dark:text-slate-200">
+                    <CalendarClock className="h-3.5 w-3.5 text-amber-500" />
+                    <span>Schedule:</span>
+                    <input
+                      type="datetime-local"
+                      value={scheduledFor}
+                      onChange={(e) => setScheduledFor(e.target.value)}
+                      className="rounded-lg border border-slate-300 bg-slate-50 px-2 py-1 text-[11px] dark:border-slate-700 dark:bg-[#202c33] dark:text-white"
+                    />
+                  </label>
+                )}
+                {taskMenuOpen && (
+                  <label className="flex items-center gap-1.5 font-medium text-slate-700 dark:text-slate-200">
+                    <CheckSquare className="h-3.5 w-3.5 text-emerald-600" />
+                    <span>Assign Task:</span>
+                    <select
+                      value={taskAssigneeId}
+                      onChange={(e) => setTaskAssigneeId(e.target.value)}
+                      className="rounded-lg border border-slate-300 bg-slate-50 px-2 py-1 text-[11px] dark:border-slate-700 dark:bg-[#202c33] dark:text-white"
+                    >
+                      <option value="">None</option>
+                      {staff
+                        .filter((s) => s.status !== "revoked")
+                        .map((s) => (
+                          <option key={s.id} value={s.id}>
+                            {s.name}
+                          </option>
+                        ))}
+                    </select>
+                  </label>
+                )}
               </div>
             )}
 
@@ -427,6 +508,34 @@ export function ComposerBar({
                       >
                         <CheckCircle2 className="h-3.5 w-3.5" />
                         <span>Ack</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setScheduleOpen((v) => !v)}
+                        className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium shadow-2xs transition ${
+                          scheduleOpen && scheduledFor
+                            ? "bg-amber-500 text-white"
+                            : "bg-white text-slate-700 hover:bg-slate-100 dark:bg-[#2a3942] dark:text-[#d1d7db]"
+                        }`}
+                        title="Schedule circular for future delivery"
+                        aria-label="Schedule message"
+                      >
+                        <CalendarClock className="h-3.5 w-3.5 text-amber-500" />
+                        <span>Schedule</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setTaskMenuOpen((v) => !v)}
+                        className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium shadow-2xs transition ${
+                          taskAssigneeId
+                            ? "bg-emerald-600 text-white"
+                            : "bg-white text-slate-700 hover:bg-slate-100 dark:bg-[#2a3942] dark:text-[#d1d7db]"
+                        }`}
+                        title="Assign this message/file as an office follow-up task"
+                        aria-label="Assign task"
+                      >
+                        <CheckSquare className="h-3.5 w-3.5 text-emerald-600" />
+                        <span>Task</span>
                       </button>
                     </>
                   )}

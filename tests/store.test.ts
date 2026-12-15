@@ -540,4 +540,134 @@ describe("Ninety7 Connect LocalStore & Auth Lifecycle", () => {
     const exported = await store.listRoomItemsForExport(announceRoom.id);
     expect(exported.length).toBe(1);
   });
+
+  it("supports file deduplication, edit, delete-for-me hide, scheduled circulars, tasks, approval, and passcode share links", async () => {
+    const setup = await store.setupWorkspace({
+      schoolName: "Ninety7 High",
+      adminName: "Principal",
+      adminTitle: "Admin",
+      deviceLabel: "Office PC",
+      platform: "Windows",
+    });
+    const inv = await store.createInvite({
+      kind: "join_user",
+      label: "Office Clerk",
+      role: "staff",
+      roomIds: [setup.rooms[0].id],
+      maxUses: 1,
+      expiresInHours: 24,
+      createdBy: setup.user.id,
+    });
+    const clerk = await store.redeemInvite({
+      code: inv.code,
+      name: "Rohan Clerk",
+      title: "Accounts",
+      deviceLabel: "Clerk Laptop",
+      platform: "Windows",
+    });
+    expect(clerk.ok).toBe(true);
+    if (!clerk.ok) return;
+
+    const room = setup.rooms[0];
+
+    // 1. SHA-256 Deduplication
+    const sampleHash = sha256("identical-fee-receipt-pdf");
+    const target = await store.createUploadTarget({
+      fileName: "fees.pdf",
+      mimeType: "application/pdf",
+      scopeType: "room",
+      scopeId: room.id,
+    });
+    await store.writeFileBytes(target.storageKey, Buffer.from("identical-fee-receipt-pdf"));
+    const firstFile = await store.createItem({
+      scopeType: "room",
+      scopeId: room.id,
+      senderUserId: setup.user.id,
+      senderDeviceId: setup.device.id,
+      itemType: "pdf",
+      fileName: "fees.pdf",
+      fileSize: 25,
+      mimeType: "application/pdf",
+      storageKey: target.storageKey,
+      fileHash: sampleHash,
+    });
+    const dedupKey = await store.findStorageKeyByHash(sampleHash);
+    expect(dedupKey).toBe(firstFile.storageKey);
+
+    // 2. Edit message text & Approval stamp
+    const edited = await store.editItemText({
+      itemId: firstFile.id,
+      userId: setup.user.id,
+      textContent: "Updated Fee Notice",
+    });
+    expect(edited?.textContent).toBe("Updated Fee Notice");
+    expect(edited?.editedAt).toBeTruthy();
+
+    const approved = await store.markItemApproved(firstFile.id, setup.user.id);
+    expect(approved?.approvedAt).toBeTruthy();
+    expect(approved?.approvedByName).toBe("Principal");
+
+    // 3. Task assignment + status update
+    const tasked = await store.setItemTask({
+      itemId: firstFile.id,
+      taskAssigneeId: clerk.user.id,
+      taskStatus: "in_progress",
+      taskDueAt: null,
+    });
+    expect(tasked?.taskStatus).toBe("in_progress");
+    expect(tasked?.taskAssigneeName).toBe("Rohan Clerk");
+    const clerkTasks = await store.listTasksForUser(clerk.user.id, "staff");
+    expect(clerkTasks.some((t) => t.id === firstFile.id)).toBe(true);
+
+    // 4. Delete for me (hidden only for clerk, still visible to admin)
+    await store.hideItemForUser(firstFile.id, clerk.user.id);
+    const clerkVisible = await store.listItems({
+      scopeType: "room",
+      scopeId: room.id,
+      requesterUserId: clerk.user.id,
+    });
+    const adminVisible = await store.listItems({
+      scopeType: "room",
+      scopeId: room.id,
+      requesterUserId: setup.user.id,
+    });
+    expect(clerkVisible.some((i) => i.id === firstFile.id)).toBe(false);
+    expect(adminVisible.some((i) => i.id === firstFile.id)).toBe(true);
+
+    // 5. Scheduled future circular hidden from recipients until trigger time, visible to sender
+    const futureIso = new Date(Date.now() + 60 * 60_000).toISOString();
+    const sched = await store.createItem({
+      scopeType: "room",
+      scopeId: room.id,
+      senderUserId: setup.user.id,
+      senderDeviceId: setup.device.id,
+      itemType: "text",
+      textContent: "Tomorrow Holiday Circular",
+      scheduledFor: futureIso,
+    });
+    const clerkList = await store.listItems({
+      scopeType: "room",
+      scopeId: room.id,
+      requesterUserId: clerk.user.id,
+    });
+    const senderList = await store.listItems({
+      scopeType: "room",
+      scopeId: room.id,
+      requesterUserId: setup.user.id,
+    });
+    expect(clerkList.some((i) => i.id === sched.id)).toBe(false);
+    expect(senderList.some((i) => i.id === sched.id)).toBe(true);
+
+    // 6. Passcode protected share link
+    const pinHash = sha256("4820");
+    const lockedLink = await store.createShareLink({
+      itemId: firstFile.id,
+      createdBy: setup.user.id,
+      expiresInHours: 24,
+      passcodeHash: pinHash,
+    });
+    expect(lockedLink.hasPasscode).toBe(true);
+    const resolvedLocked = await store.getShareLinkByToken(lockedLink.token);
+    expect(resolvedLocked?.passcodeHash).toBe(pinHash);
+  });
 });

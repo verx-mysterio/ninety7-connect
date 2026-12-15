@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import { NextResponse } from "next/server";
+import { isShareCookieAuthorized } from "@/lib/share-cookie";
 import { getStore } from "@/lib/store";
 
 export const dynamic = "force-dynamic";
@@ -14,6 +15,10 @@ export async function GET(
   const data = await store.getShareLinkByToken(token);
   if (!data || !data.item.storageKey) {
     return NextResponse.json({ error: "Shared file expired or not found." }, { status: 404 });
+  }
+
+  if (!isShareCookieAuthorized(req.headers.get("cookie"), token, data.passcodeHash || null)) {
+    return NextResponse.json({ error: "Passcode required." }, { status: 401 });
   }
 
   const target = await store.getFileReadTarget(

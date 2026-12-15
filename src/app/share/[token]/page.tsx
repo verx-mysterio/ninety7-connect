@@ -1,4 +1,7 @@
+import { cookies } from "next/headers";
 import { Download, FileText, ShieldCheck } from "lucide-react";
+import { SharePasscodeGate } from "@/components/SharePasscodeGate";
+import { expectedSharePassCookieValue, sharePassCookieName } from "@/lib/share-cookie";
 import { getStore } from "@/lib/store";
 import { formatBytes } from "@/lib/utils";
 
@@ -26,6 +29,20 @@ export default async function PublicSharePage({
         </div>
       </main>
     );
+  }
+
+  if (data.passcodeHash) {
+    const cookieStore = await cookies();
+    const cookieVal = cookieStore.get(sharePassCookieName(token))?.value;
+    if (cookieVal !== expectedSharePassCookieValue(token, data.passcodeHash)) {
+      return (
+        <SharePasscodeGate
+          token={token}
+          schoolName={data.schoolName}
+          senderName={data.item.senderName}
+        />
+      );
+    }
   }
 
   const { item, link, schoolName } = data;

@@ -25,6 +25,7 @@ import type {
   ShareLinkRecord,
   StaffWithDevices,
   StorageUsage,
+  TaskStatus,
   User,
   Workspace,
 } from "@/lib/types";
@@ -250,8 +251,16 @@ export class LocalStore implements DataStore {
         token text not null unique,
         item_id text not null references items(id) on delete cascade,
         created_by text not null references users(id) on delete cascade,
+        passcode_hash text,
         expires_at text not null,
         created_at text not null
+      );
+
+      create table if not exists item_hides (
+        item_id text not null references items(id) on delete cascade,
+        user_id text not null references users(id) on delete cascade,
+        hidden_at text not null,
+        primary key (item_id, user_id)
       );
     `);
 
@@ -267,6 +276,15 @@ export class LocalStore implements DataStore {
     this.ensureColumn("items", "forwarded_from_name", "text");
     this.ensureColumn("items", "allow_ack", "integer not null default 0");
     this.ensureColumn("items", "poll_data", "text");
+    this.ensureColumn("items", "file_hash", "text");
+    this.ensureColumn("items", "edited_at", "text");
+    this.ensureColumn("items", "scheduled_for", "text");
+    this.ensureColumn("items", "task_assignee_id", "text");
+    this.ensureColumn("items", "task_status", "text");
+    this.ensureColumn("items", "task_due_at", "text");
+    this.ensureColumn("items", "approved_by", "text");
+    this.ensureColumn("items", "approved_at", "text");
+    this.ensureColumn("share_links", "passcode_hash", "text");
     this.seedBuiltinRoles();
   }
 
@@ -656,6 +674,17 @@ export class LocalStore implements DataStore {
       }
     }
 
+    const userNamesMap = new Map<string, string>();
+    const allUserRows = this.db.prepare("select id, name from users").all() as Array<
+      Record<string, unknown>
+    >;
+    for (const ur of allUserRows) {
+      userNamesMap.set(String(ur.id), String(ur.name));
+    }
+
+    const taskAssigneeId = row.task_assignee_id ? String(row.task_assignee_id) : null;
+    const approvedBy = row.approved_by ? String(row.approved_by) : null;
+
     return {
       id,
       scopeType: row.scope_type as ScopeType,
@@ -668,12 +697,22 @@ export class LocalStore implements DataStore {
       fileSize: row.file_size === null || row.file_size === undefined ? null : Number(row.file_size),
       mimeType: row.mime_type ? String(row.mime_type) : null,
       storageKey: row.storage_key ? String(row.storage_key) : null,
+      fileHash: row.file_hash ? String(row.file_hash) : null,
       pinnedAt: row.pinned_at ? String(row.pinned_at) : null,
       pinnedBy: row.pinned_by ? String(row.pinned_by) : null,
       replyToItemId: replyId,
       forwardedFromName: row.forwarded_from_name ? String(row.forwarded_from_name) : null,
       allowAck: Boolean(row.allow_ack),
       poll,
+      editedAt: row.edited_at ? String(row.edited_at) : null,
+      scheduledFor: row.scheduled_for ? String(row.scheduled_for) : null,
+      taskAssigneeId,
+      taskAssigneeName: taskAssigneeId ? userNamesMap.get(taskAssigneeId) || "Staff" : null,
+      taskStatus: (row.task_status as TaskStatus | null) || null,
+      taskDueAt: row.task_due_at ? String(row.task_due_at) : null,
+      approvedBy,
+      approvedByName: approvedBy ? userNamesMap.get(approvedBy) || "Admin" : null,
+      approvedAt: row.approved_at ? String(row.approved_at) : null,
       createdAt: String(row.created_at),
       senderName: String(row.sender_name || "Staff"),
       senderTitle: String(row.sender_title || "Office Staff"),
@@ -1623,6 +1662,22 @@ export class LocalStore implements DataStore {
       args.push(params.since);
     }
 
+    if (params.requesterUserId) {
+      const nowIso = new Date().toISOString();
+      conditions.push(
+        "not exists (select 1 from item_hides ih where ih.item_id = i.id and ih.user_id = ?)"
+      );
+      args.push(params.requesterUserId);
+      conditions.push(
+        "(i.scheduled_for is null or i.scheduled_for <= ? or i.sender_user_id = ?)"
+      );
+      args.push(nowIso, params.requesterUserId);
+    } else {
+      const nowIso = new Date().toISOString();
+      conditions.push("(i.scheduled_for is null or i.scheduled_for <= ?)");
+      args.push(nowIso);
+    }
+
     if (params.itemType && params.itemType !== "all") {
       conditions.push("i.item_type = ?");
       args.push(params.itemType);
@@ -1685,8 +1740,8 @@ export class LocalStore implements DataStore {
     this.db
       .prepare(
         `insert into items
-         (id, scope_type, scope_id, sender_user_id, sender_device_id, item_type, text_content, file_name, file_size, mime_type, storage_key, reply_to_item_id, forwarded_from_name, allow_ack, poll_data, created_at)
-         values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         (id, scope_type, scope_id, sender_user_id, sender_device_id, item_type, text_content, file_name, file_size, mime_type, storage_key, file_hash, reply_to_item_id, forwarded_from_name, allow_ack, poll_data, scheduled_for, task_assignee_id, task_status, task_due_at, created_at)
+         values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
@@ -1700,10 +1755,15 @@ export class LocalStore implements DataStore {
         params.fileSize ?? null,
         params.mimeType || null,
         params.storageKey || null,
+        params.fileHash || null,
         params.replyToItemId || null,
         params.forwardedFromName || null,
         params.allowAck ? 1 : 0,
         pollJson,
+        params.scheduledFor || null,
+        params.taskAssigneeId || null,
+        params.taskAssigneeId ? params.taskStatus || "pending" : params.taskStatus || null,
+        params.taskDueAt || null,
         now
       );
 
@@ -2076,6 +2136,7 @@ export class LocalStore implements DataStore {
     itemId: string;
     createdBy: string;
     expiresInHours: number;
+    passcodeHash?: string | null;
   }): Promise<ShareLinkRecord> {
     const id = crypto.randomUUID();
     const token = generateSecureCode(16);
@@ -2086,14 +2147,23 @@ export class LocalStore implements DataStore {
     const createdAt = now.toISOString();
     this.db
       .prepare(
-        "insert into share_links (id, token, item_id, created_by, expires_at, created_at) values (?, ?, ?, ?, ?, ?)"
+        "insert into share_links (id, token, item_id, created_by, passcode_hash, expires_at, created_at) values (?, ?, ?, ?, ?, ?, ?)"
       )
-      .run(id, token, params.itemId, params.createdBy, expiresAt, createdAt);
+      .run(
+        id,
+        token,
+        params.itemId,
+        params.createdBy,
+        params.passcodeHash || null,
+        expiresAt,
+        createdAt
+      );
     return {
       id,
       token,
       itemId: params.itemId,
       createdBy: params.createdBy,
+      hasPasscode: Boolean(params.passcodeHash),
       expiresAt,
       createdAt,
     };
@@ -2103,6 +2173,7 @@ export class LocalStore implements DataStore {
     link: ShareLinkRecord;
     item: ItemWithSender;
     schoolName: string;
+    passcodeHash?: string | null;
   } | null> {
     const row = this.db
       .prepare("select * from share_links where token = ?")
@@ -2114,18 +2185,134 @@ export class LocalStore implements DataStore {
     const item = await this.getItemById(String(row.item_id));
     if (!item) return null;
     const ws = await this.getWorkspace();
+    const passcodeHash = row.passcode_hash ? String(row.passcode_hash) : null;
     return {
       link: {
         id: String(row.id),
         token: String(row.token),
         itemId: String(row.item_id),
         createdBy: String(row.created_by),
+        hasPasscode: Boolean(passcodeHash),
         expiresAt: String(row.expires_at),
         createdAt: String(row.created_at),
       },
       item,
       schoolName: ws?.schoolName || "Ninety7 Connect",
+      passcodeHash,
     };
+  }
+
+  async findStorageKeyByHash(fileHash: string): Promise<string | null> {
+    if (!fileHash) return null;
+    const row = this.db
+      .prepare(
+        "select storage_key from items where file_hash = ? and storage_key is not null limit 1"
+      )
+      .get(fileHash) as Record<string, unknown> | undefined;
+    return row?.storage_key ? String(row.storage_key) : null;
+  }
+
+  async editItemText(params: {
+    itemId: string;
+    userId: string;
+    textContent: string;
+  }): Promise<ItemWithSender | null> {
+    const row = this.db
+      .prepare("select sender_user_id, created_at from items where id = ?")
+      .get(params.itemId) as Record<string, unknown> | undefined;
+    if (!row || String(row.sender_user_id) !== params.userId) return null;
+    const ageMs = Date.now() - new Date(String(row.created_at)).getTime();
+    if (ageMs > 15 * 60_000) return null;
+    const editedAt = new Date().toISOString();
+    this.db
+      .prepare("update items set text_content = ?, edited_at = ? where id = ?")
+      .run(params.textContent.trim(), editedAt, params.itemId);
+    return this.getItemById(params.itemId);
+  }
+
+  async hideItemForUser(itemId: string, userId: string): Promise<boolean> {
+    this.db
+      .prepare("insert or ignore into item_hides (item_id, user_id, hidden_at) values (?, ?, ?)")
+      .run(itemId, userId, new Date().toISOString());
+    return true;
+  }
+
+  async setItemTask(params: {
+    itemId: string;
+    taskAssigneeId?: string | null;
+    taskStatus?: TaskStatus | null;
+    taskDueAt?: string | null;
+  }): Promise<ItemWithSender | null> {
+    const existing = await this.getItemById(params.itemId);
+    if (!existing) return null;
+    const nextAssignee =
+      params.taskAssigneeId !== undefined ? params.taskAssigneeId : existing.taskAssigneeId || null;
+    const nextStatus =
+      params.taskStatus !== undefined ? params.taskStatus : existing.taskStatus || "pending";
+    const nextDue = params.taskDueAt !== undefined ? params.taskDueAt : existing.taskDueAt || null;
+    this.db
+      .prepare(
+        "update items set task_assignee_id = ?, task_status = ?, task_due_at = ? where id = ?"
+      )
+      .run(nextAssignee, nextStatus, nextDue, params.itemId);
+    return this.getItemById(params.itemId);
+  }
+
+  async listTasksForUser(userId: string, role: Role): Promise<ItemWithSender[]> {
+    const rooms = await this.listRoomsForUser(userId, role);
+    const staff = await this.listActiveStaff();
+    const roomIds = rooms.map((r) => r.id);
+    const dmIds = staff
+      .filter((s) => s.id !== userId)
+      .map((s) => canonicalDmScopeId(userId, s.id));
+
+    const scopeClauses: string[] = ["(i.scope_type = 'personal' and i.scope_id = ?)"];
+    const scopeArgs: Array<string | number> = [userId];
+    if (roomIds.length > 0) {
+      scopeClauses.push(`(i.scope_type = 'room' and i.scope_id in (${roomIds.map(() => "?").join(",")}))`);
+      scopeArgs.push(...roomIds);
+    }
+    if (dmIds.length > 0) {
+      scopeClauses.push(`(i.scope_type = 'dm' and i.scope_id in (${dmIds.map(() => "?").join(",")}))`);
+      scopeArgs.push(...dmIds);
+    }
+
+    const rows = this.db
+      .prepare(
+        `select i.*, u.name as sender_name, u.title as sender_title, u.role as sender_role, u.custom_role_id as sender_custom_role_id, d.label as sender_device_label
+         from items i
+         join users u on u.id = i.sender_user_id
+         left join devices d on d.id = i.sender_device_id
+         where (${scopeClauses.join(" or ")})
+           and i.task_status is not null
+         order by case i.task_status when 'pending' then 0 when 'in_progress' then 1 else 2 end, i.created_at desc
+         limit 100`
+      )
+      .all(...scopeArgs) as Array<Record<string, unknown>>;
+
+    return this.hydrateItemRowsSync(rows, userId);
+  }
+
+  async markItemApproved(
+    itemId: string,
+    approverUserId: string,
+    opts?: { newStorageKey?: string | null; newFileSize?: number | null }
+  ): Promise<ItemWithSender | null> {
+    const existing = await this.getItemById(itemId);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    if (opts?.newStorageKey) {
+      this.db
+        .prepare(
+          "update items set approved_by = ?, approved_at = ?, storage_key = ?, file_size = coalesce(?, file_size) where id = ?"
+        )
+        .run(approverUserId, now, opts.newStorageKey, opts.newFileSize ?? null, itemId);
+    } else {
+      this.db
+        .prepare("update items set approved_by = ?, approved_at = ? where id = ?")
+        .run(approverUserId, now, itemId);
+    }
+    return this.getItemById(itemId);
   }
 
   async searchAllScopes(params: {

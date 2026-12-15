@@ -31,6 +31,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$url = '${safeUrl}';" ^
   "$edge = @((Join-Path $env:ProgramFiles 'Microsoft\\Edge\\Application\\msedge.exe'), (Join-Path ${"${env:ProgramFiles(x86)}"} 'Microsoft\\Edge\\Application\\msedge.exe'), (Join-Path $env:ProgramFiles 'Google\\Chrome\\Application\\chrome.exe'), (Join-Path $env:LOCALAPPDATA 'Google\\Chrome\\Application\\chrome.exe')) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1;" ^
   "if (-not $edge) { Start-Process $url; exit 0 };" ^
+  "$appDir = Join-Path $env:LOCALAPPDATA 'Ninety7Connect';" ^
+  "New-Item -ItemType Directory -Force -Path $appDir | Out-Null;" ^
+  "$icoPath = Join-Path $appDir 'ninety7.ico';" ^
+  "try { Invoke-WebRequest -Uri ($url + '/brand-icon.ico') -OutFile $icoPath -UseBasicParsing -TimeoutSec 10 } catch {};" ^
+  "$iconLoc = if (Test-Path $icoPath) { $icoPath + ',0' } else { $edge + ',0' };" ^
   "$ws = New-Object -ComObject WScript.Shell;" ^
   "$desktop = [Environment]::GetFolderPath('Desktop');" ^
   "$startMenu = [Environment]::GetFolderPath('Programs');" ^
@@ -41,7 +46,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "    $lnk.Arguments = ('--app=' + $url + ' --class=Ninety7Connect');" ^
   "    $lnk.WorkingDirectory = $env:USERPROFILE;" ^
   "    $lnk.Description = 'Ninety7 Connect - School Sharing Desktop App';" ^
-  "    $lnk.IconLocation = ($edge + ',0');" ^
+  "    $lnk.IconLocation = $iconLoc;" ^
   "    $lnk.Save();" ^
   "  }" ^
   "}" ^
