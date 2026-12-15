@@ -1596,6 +1596,11 @@ export class SupabaseStore implements DataStore {
         ? "*, sender:users!sender_user_id(name, title, role, custom_role_id), device:devices!sender_device_id(label)"
         : "*, sender:users!sender_user_id(name, title, role), device:devices!sender_device_id(label)";
 
+    const trimmedQuery = params.query?.trim() || "";
+    const safePattern = trimmedQuery
+      .replace(/[\s%_,\\"'()]+/g, "%")
+      .replace(/^%+|%+$/g, "");
+
     const runQuery = async (withCustomRole: boolean) => {
       let q = this.client
         .from("items")
@@ -1614,6 +1619,9 @@ export class SupabaseStore implements DataStore {
       if (params.itemType && params.itemType !== "all") {
         q = q.eq("item_type", params.itemType);
       }
+      if (safePattern) {
+        q = q.or(`text_content.ilike.%${safePattern}%,file_name.ilike.%${safePattern}%`);
+      }
       return q;
     };
 
@@ -1626,19 +1634,7 @@ export class SupabaseStore implements DataStore {
     if (error) throw error;
 
     const rows = (data || []) as unknown as Array<Record<string, unknown>>;
-    const mapped = await this.hydrateSupabaseRows(rows, params.requesterUserId, true);
-
-    if (params.query && params.query.trim()) {
-      const needle = params.query.trim().toLowerCase();
-      return mapped.filter(
-        (item) =>
-          (item.textContent && item.textContent.toLowerCase().includes(needle)) ||
-          (item.fileName && item.fileName.toLowerCase().includes(needle)) ||
-          item.senderName.toLowerCase().includes(needle)
-      );
-    }
-
-    return mapped;
+    return this.hydrateSupabaseRows(rows, params.requesterUserId, true);
   }
 
   async getItemById(itemId: string): Promise<ItemWithSender | null> {
@@ -2403,16 +2399,30 @@ export class SupabaseStore implements DataStore {
     ]);
 
     const scopeIds = Array.from(allowedScopes).map((k) => k.split(":")[1]);
-    const safeLike = clean.replace(/[%_]/g, "");
-    const { data, error } = await this.client
-      .from("items")
-      .select(
-        "*, sender:users!sender_user_id(name, title, role, custom_role_id), device:devices!sender_device_id(label)"
-      )
-      .in("scope_id", scopeIds)
-      .or(`text_content.ilike.%${safeLike}%,file_name.ilike.%${safeLike}%`)
-      .order("created_at", { ascending: false })
-      .limit(Math.min(Math.max(params.limit || 40, 1), 100));
+    const safePattern = clean
+      .replace(/[\s%_,\\"'()]+/g, "%")
+      .replace(/^%+|%+$/g, "");
+    if (!safePattern || scopeIds.length === 0) return [];
+
+    const runSearch = async (withCustomRole: boolean) =>
+      this.client
+        .from("items")
+        .select(
+          withCustomRole
+            ? "*, sender:users!sender_user_id(name, title, role, custom_role_id), device:devices!sender_device_id(label)"
+            : "*, sender:users!sender_user_id(name, title, role), device:devices!sender_device_id(label)"
+        )
+        .in("scope_id", scopeIds)
+        .or(`text_content.ilike.%${safePattern}%,file_name.ilike.%${safePattern}%`)
+        .order("created_at", { ascending: false })
+        .limit(Math.min(Math.max(params.limit || 40, 1), 100));
+
+    let { data, error } = await runSearch(true);
+    if (error && String(error.message || "").includes("custom_role_id")) {
+      const retry = await runSearch(false);
+      data = retry.data;
+      error = retry.error;
+    }
 
     if (error || !data) return [];
     const filtered = (data as unknown as Array<Record<string, unknown>>).filter((r) =>

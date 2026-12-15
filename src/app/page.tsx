@@ -1,6 +1,6 @@
 "use client";
 
-import { AlertTriangle, ArrowRight, KeyRound, Lock, RefreshCw, School, ShieldCheck } from "lucide-react";
+import { AlertTriangle, ArrowRight, Lock, RefreshCw, ShieldCheck } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import { PinLockScreen, getLocalPinKey, getPinIdleMinutesKey } from "@/components/PinModal";
@@ -161,9 +161,11 @@ export default function HomePage() {
       <div className="flex min-h-screen items-center justify-center bg-gradient-to-br from-indigo-50 via-white to-sky-50 p-4">
         <div className="w-full max-w-md rounded-3xl border border-slate-200 bg-white p-8 shadow-xl">
           <div className="mb-6 flex items-center gap-3">
-            <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-600 text-white shadow-md">
-              <School className="h-6 w-6" />
-            </div>
+            <img
+              src="/icon-192.png?v=5"
+              alt="Ninety7 Connect"
+              className="h-12 w-12 rounded-2xl shadow-md"
+            />
             <div>
               <h1 className="text-xl font-bold text-slate-900">Ninety7 Connect</h1>
               <p className="text-xs text-slate-500">Initial School Workspace Setup</p>
@@ -283,9 +285,11 @@ export default function HomePage() {
       <div className="flex min-h-screen items-center justify-center bg-gradient-to-br from-slate-50 via-white to-indigo-50 p-4">
         <div className="w-full max-w-md rounded-3xl border border-slate-200 bg-white p-8 shadow-xl">
           <div className="mb-5 flex items-center gap-3">
-            <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-600 text-white">
-              <KeyRound className="h-6 w-6" />
-            </div>
+            <img
+              src="/icon-192.png?v=5"
+              alt="Ninety7 Connect"
+              className="h-12 w-12 rounded-2xl shadow-sm"
+            />
             <div>
               <h1 className="text-xl font-bold text-slate-900">
                 {bootstrap.workspace?.schoolName || "Ninety7 Connect"}

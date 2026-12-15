@@ -53,6 +53,12 @@ export async function GET(req: Request) {
       return res;
     }
 
+    const countsOnly = new URL(req.url).searchParams.get("countsOnly") === "1";
+    if (countsOnly) {
+      const unreadCounts = await store.getUnreadCounts(session.user.id, session.user.role);
+      return NextResponse.json({ unreadCounts });
+    }
+
     const [myDevices, rooms, staff, storageUsage, unreadCounts] = await Promise.all([
       store.listMyDevices(session.user.id),
       store.listRoomsForUser(session.user.id, session.user.role),

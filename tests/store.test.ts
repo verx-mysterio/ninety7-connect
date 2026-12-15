@@ -669,5 +669,44 @@ describe("Ninety7 Connect LocalStore & Auth Lifecycle", () => {
     expect(lockedLink.hasPasscode).toBe(true);
     const resolvedLocked = await store.getShareLinkByToken(lockedLink.token);
     expect(resolvedLocked?.passcodeHash).toBe(pinHash);
+
+    // 7. File-by-name search across >55 newer messages + spaces/parentheses filenames
+    const receiptKey = `room/${room.id}/annual-receipt.pdf`;
+    await store.writeFileBytes(receiptKey, Buffer.from("%PDF-1.4 receipt"));
+    const oldReceipt = await store.createItem({
+      scopeType: "room",
+      scopeId: room.id,
+      senderUserId: setup.user.id,
+      senderDeviceId: setup.device.id,
+      itemType: "pdf",
+      fileName: "Annual Fee Receipt (2026).pdf",
+      fileSize: 16,
+      mimeType: "application/pdf",
+      storageKey: receiptKey,
+    });
+    for (let k = 0; k < 55; k++) {
+      await store.createItem({
+        scopeType: "room",
+        scopeId: room.id,
+        senderUserId: setup.user.id,
+        senderDeviceId: setup.device.id,
+        itemType: "text",
+        textContent: `Daily update #${k}`,
+      });
+    }
+    const inChatFileHits = await store.listItems({
+      scopeType: "room",
+      scopeId: room.id,
+      query: "Fee Receipt (2026)",
+      requesterUserId: clerk.user.id,
+    });
+    expect(inChatFileHits.some((i) => i.id === oldReceipt.id)).toBe(true);
+
+    const globalFileHits = await store.searchAllScopes({
+      userId: clerk.user.id,
+      role: "staff",
+      query: "Annual Fee",
+    });
+    expect(globalFileHits.some((i) => i.id === oldReceipt.id)).toBe(true);
   });
 });

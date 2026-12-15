@@ -252,6 +252,55 @@ export function WorkspaceApp({
   alertsRef.current = alertsEnabled;
   const itemsRef = useRef(items);
   itemsRef.current = items;
+  const unreadMapRef = useRef(unreadMap);
+  unreadMapRef.current = unreadMap;
+  const notifiedIdsRef = useRef<Set<string>>(new Set());
+  const fetchSeqRef = useRef(0);
+
+  const notifyDevice = useCallback(
+    async (opts: { tag: string; title: string; body: string }) => {
+      if (typeof Notification === "undefined" || Notification.permission !== "granted") {
+        return;
+      }
+      if (notifiedIdsRef.current.has(opts.tag)) return;
+      notifiedIdsRef.current.add(opts.tag);
+      if (notifiedIdsRef.current.size > 200) {
+        const first = notifiedIdsRef.current.values().next().value;
+        if (first) notifiedIdsRef.current.delete(first);
+      }
+
+      const notifOptions: NotificationOptions = {
+        body: opts.body,
+        icon: "/icon-192.png?v=5",
+        badge: "/icon-192.png?v=5",
+        tag: opts.tag,
+        data: { url: "/" },
+      };
+
+      try {
+        if ("serviceWorker" in navigator) {
+          const reg = await navigator.serviceWorker.getRegistration();
+          if (reg) {
+            await reg.showNotification(opts.title, notifOptions);
+            return;
+          }
+        }
+      } catch {
+        // Fallback to window Notification below
+      }
+
+      try {
+        new Notification(opts.title, {
+          body: opts.body,
+          icon: "/icon-192.png?v=5",
+          tag: opts.tag,
+        });
+      } catch {
+        // Browsers requiring SW notifications cannot open raw window Notification
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     setSoundEnabled(localStorage.getItem(SOUND_PREF_KEY) !== "0");
@@ -336,7 +385,8 @@ export function WorkspaceApp({
 
   useEffect(() => {
     if (typeof Notification !== "undefined" && Notification.permission === "granted") {
-      setAlertsEnabled(true);
+      const savedPref = localStorage.getItem("n97_alerts_enabled");
+      setAlertsEnabled(savedPref !== "0");
     }
     const onBeforeInstall = (e: Event) => {
       e.preventDefault();
@@ -348,6 +398,7 @@ export function WorkspaceApp({
 
   const fetchItems = useCallback(
     async (target: ActiveChannel, filter: FilterChip, query: string, silent = false) => {
+      const reqSeq = ++fetchSeqRef.current;
       const canUseCache = filter === "all" && !query.trim();
       let showedCached = false;
 
@@ -362,6 +413,7 @@ export function WorkspaceApp({
           const idbCached = await readCachedChannel(target.scopeType, target.scopeId);
           if (
             idbCached &&
+            reqSeq === fetchSeqRef.current &&
             channelRef.current.scopeType === target.scopeType &&
             channelRef.current.scopeId === target.scopeId
           ) {
@@ -383,7 +435,7 @@ export function WorkspaceApp({
           scopeId: target.scopeId,
           itemType: filter,
           q: query,
-          limit: "50",
+          limit: query.trim() ? "100" : "50",
         });
         const res = await fetch(`/api/items?${params.toString()}`, { cache: "no-store" });
         if (res.status === 401) {
@@ -396,6 +448,7 @@ export function WorkspaceApp({
         if (res.ok) {
           const data = (await res.json()) as { items: ItemWithSender[]; hasMore?: boolean };
           if (
+            reqSeq !== fetchSeqRef.current ||
             channelRef.current.scopeType !== target.scopeType ||
             channelRef.current.scopeId !== target.scopeId
           ) {
@@ -480,9 +533,14 @@ export function WorkspaceApp({
   }, [hasMoreItems, items, loadingOlder, searchQuery, typeFilter]);
 
   useEffect(() => {
-    if (navTab === "my_devices" || navTab === "rooms") {
-      fetchItems(channel, typeFilter, searchQuery);
+    if (navTab !== "my_devices" && navTab !== "rooms") return;
+    if (searchQuery.trim()) {
+      const timer = setTimeout(() => {
+        fetchItems(channel, typeFilter, searchQuery);
+      }, 180);
+      return () => clearTimeout(timer);
     }
+    fetchItems(channel, typeFilter, searchQuery);
   }, [channel, typeFilter, searchQuery, navTab, fetchItems]);
 
   const triggerRefresh = useCallback(async () => {
@@ -553,20 +611,16 @@ export function WorkspaceApp({
         }
         if (event.item.senderDeviceId !== device.id) {
           playNotificationChime();
-        }
-        if (
-          alertsRef.current &&
-          event.item.senderDeviceId !== device.id &&
-          typeof Notification !== "undefined" &&
-          Notification.permission === "granted"
-        ) {
-          const body = event.item.fileName
-            ? `Shared ${event.item.fileName}`
-            : event.item.textContent?.slice(0, 100) || "New shared item";
-          new Notification(`${event.item.senderName} · Ninety7 Connect`, {
-            body,
-            icon: "/icon-192.png",
-          });
+          if (alertsRef.current) {
+            const body = event.item.fileName
+              ? `Shared ${event.item.fileName}`
+              : event.item.textContent?.slice(0, 100) || "New shared item";
+            notifyDevice({
+              tag: `item-${event.item.id}`,
+              title: `${event.item.senderName} · Ninety7 Connect`,
+              body,
+            });
+          }
         }
         return;
       }
@@ -737,26 +791,28 @@ export function WorkspaceApp({
     }
   }, [bootstrap.supabaseUrl, bootstrap.supabaseAnonKey, handleRealtimeEvent]);
 
-  // Silent zero-flicker delta sync + metadata (ticks/reactions/tasks/edits) refresh
+  // Silent zero-flicker delta sync + cross-room notifications + metadata (ticks/reactions/tasks)
   useEffect(() => {
     let syncCount = 0;
     const syncDelta = async () => {
-      if (
-        typeof document === "undefined" ||
-        document.visibilityState !== "visible" ||
-        (navTab !== "my_devices" && navTab !== "rooms") ||
-        refreshing ||
-        loadingItems ||
-        typeFilter !== "all" ||
-        searchQuery.trim() !== ""
-      ) {
+      if (typeof document === "undefined" || refreshing || loadingItems) {
+        return;
+      }
+      const isVisible = document.visibilityState === "visible";
+      const inChatView = navTab === "my_devices" || navTab === "rooms";
+      if (!isVisible && !alertsRef.current) {
         return;
       }
       syncCount++;
       const cur = channelRef.current;
       const latest = itemsRef.current[0]?.createdAt;
       try {
-        if (latest) {
+        if (
+          latest &&
+          inChatView &&
+          typeFilter === "all" &&
+          searchQuery.trim() === ""
+        ) {
           const params = new URLSearchParams({
             scopeType: cur.scopeType,
             scopeId: cur.scopeId,
@@ -772,13 +828,24 @@ export function WorkspaceApp({
               channelRef.current.scopeType === cur.scopeType &&
               channelRef.current.scopeId === cur.scopeId
             ) {
+              const incomingOtherDevice = incoming.filter((i) => i.senderDeviceId !== device.id);
+              if (incomingOtherDevice.length > 0) {
+                playNotificationChime();
+                if (alertsRef.current) {
+                  const first = incomingOtherDevice[0];
+                  notifyDevice({
+                    tag: `item-${first.id}`,
+                    title: `${first.senderName} · Ninety7 Connect`,
+                    body: first.fileName
+                      ? `Shared ${first.fileName}`
+                      : first.textContent?.slice(0, 100) || "New shared item",
+                  });
+                }
+              }
               setItems((prev) => {
                 const existing = new Set(prev.map((p) => p.id));
                 const brandNew = incoming.filter((i) => !existing.has(i.id));
                 if (brandNew.length === 0) return prev;
-                if (brandNew.some((i) => i.senderDeviceId !== device.id)) {
-                  playNotificationChime();
-                }
                 const merged = [...brandNew, ...prev];
                 writeCachedChannel(cur.scopeType, cur.scopeId, merged, hasMoreItems).catch(
                   () => {}
@@ -789,32 +856,63 @@ export function WorkspaceApp({
           }
         }
 
-        // Every 2nd tick, silently sync read receipts / reactions / tasks / edits in-place
-        const trackedIds = itemsRef.current
-          .filter((i) => !i.pendingOffline)
-          .slice(0, 35)
-          .map((i) => i.id);
-        if (trackedIds.length > 0 && syncCount % 2 === 0) {
-          const metaParams = new URLSearchParams({
-            scopeType: cur.scopeType,
-            scopeId: cur.scopeId,
-            ids: trackedIds.join(","),
-          });
-          const metaRes = await fetch(`/api/items?${metaParams.toString()}`, {
-            cache: "no-store",
-          });
-          if (metaRes.ok) {
-            const metaData = (await metaRes.json()) as { items?: ItemWithSender[] };
-            const refreshed = metaData.items || [];
-            if (
-              refreshed.length > 0 &&
-              channelRef.current.scopeType === cur.scopeType &&
-              channelRef.current.scopeId === cur.scopeId
-            ) {
-              const mapById = new Map(refreshed.map((r) => [r.id, r]));
-              setItems((prev) =>
-                prev.map((old) => mapById.get(old.id) || old)
-              );
+        // Every 2nd tick: check cross-room unread counts (works even on serverless Vercel!) + active item receipts/tasks
+        if (syncCount % 2 === 0) {
+          const countsRes = await fetch("/api/bootstrap?countsOnly=1", { cache: "no-store" });
+          if (countsRes.ok) {
+            const countsData = (await countsRes.json()) as {
+              unreadCounts?: Record<string, number>;
+            };
+            const nextMap = countsData.unreadCounts || {};
+            const prevMap = unreadMapRef.current;
+            for (const [k, count] of Object.entries(nextMap)) {
+              if (
+                count > (prevMap[k] || 0) &&
+                k !== `${cur.scopeType}:${cur.scopeId}` &&
+                alertsRef.current
+              ) {
+                playNotificationChime();
+                const roomName = k.startsWith("room:")
+                  ? bootstrap.rooms.find((r) => r.id === k.slice(5))?.name || "Office Room"
+                  : k.startsWith("personal:")
+                  ? "My Devices"
+                  : "Personal Chat";
+                notifyDevice({
+                  tag: `unread-${k}-${count}`,
+                  title: `${roomName} · Ninety7 Connect`,
+                  body: `You have ${count} unread transfer${count > 1 ? "s" : ""}`,
+                });
+              }
+            }
+            setUnreadMap(nextMap);
+          }
+
+          if (isVisible && inChatView) {
+            const trackedIds = itemsRef.current
+              .filter((i) => !i.pendingOffline)
+              .slice(0, 35)
+              .map((i) => i.id);
+            if (trackedIds.length > 0) {
+              const metaParams = new URLSearchParams({
+                scopeType: cur.scopeType,
+                scopeId: cur.scopeId,
+                ids: trackedIds.join(","),
+              });
+              const metaRes = await fetch(`/api/items?${metaParams.toString()}`, {
+                cache: "no-store",
+              });
+              if (metaRes.ok) {
+                const metaData = (await metaRes.json()) as { items?: ItemWithSender[] };
+                const refreshed = metaData.items || [];
+                if (
+                  refreshed.length > 0 &&
+                  channelRef.current.scopeType === cur.scopeType &&
+                  channelRef.current.scopeId === cur.scopeId
+                ) {
+                  const mapById = new Map(refreshed.map((r) => [r.id, r]));
+                  setItems((prev) => prev.map((old) => mapById.get(old.id) || old));
+                }
+              }
             }
           }
         }
@@ -838,7 +936,17 @@ export function WorkspaceApp({
       document.removeEventListener("visibilitychange", onFocusOrVis);
       clearInterval(timer);
     };
-  }, [device.id, hasMoreItems, loadingItems, navTab, refreshing, searchQuery, typeFilter]);
+  }, [
+    bootstrap.rooms,
+    device.id,
+    hasMoreItems,
+    loadingItems,
+    navTab,
+    notifyDevice,
+    refreshing,
+    searchQuery,
+    typeFilter,
+  ]);
 
   // Offline Outbox load + auto-flush on reconnect
   useEffect(() => {
@@ -1576,14 +1684,26 @@ export function WorkspaceApp({
 
   const toggleAlerts = async () => {
     if (typeof Notification === "undefined") {
-      setErrorBanner("Desktop notifications are not supported in this browser.");
+      setErrorBanner("Notifications are not supported in this browser.");
+      return;
+    }
+    if (Notification.permission === "denied") {
+      setErrorBanner(
+        "Notifications are blocked in your browser settings. Click the Lock/Site icon beside the URL and allow Notifications, then tap the Bell icon again."
+      );
       return;
     }
     if (Notification.permission === "granted") {
       const next = !alertsEnabled;
       setAlertsEnabled(next);
+      localStorage.setItem("n97_alerts_enabled", next ? "1" : "0");
       if (next) {
         await subscribePushIfConfigured();
+        await notifyDevice({
+          tag: `n97-alerts-on-${Date.now()}`,
+          title: "Ninety7 Connect Alerts Enabled",
+          body: "You will now receive instant alerts for new circulars, files & chats.",
+        });
         showToast("Notifications enabled");
       } else if ("serviceWorker" in navigator) {
         try {
@@ -1607,9 +1727,17 @@ export function WorkspaceApp({
     const perm = await Notification.requestPermission();
     const granted = perm === "granted";
     setAlertsEnabled(granted);
+    localStorage.setItem("n97_alerts_enabled", granted ? "1" : "0");
     if (granted) {
       await subscribePushIfConfigured();
+      await notifyDevice({
+        tag: `n97-alerts-on-${Date.now()}`,
+        title: "Ninety7 Connect Alerts Enabled",
+        body: "You will now receive instant alerts for new circulars, files & chats.",
+      });
       showToast("Notifications enabled");
+    } else if (perm === "denied") {
+      setErrorBanner("Notification permission was denied. Enable it in browser site settings to receive alerts.");
     }
   };
 
@@ -1858,13 +1986,23 @@ export function WorkspaceApp({
 
         {showInChatSearch && (
           <div className="mt-2.5 space-y-2 border-t border-slate-200/70 pt-2.5 dark:border-slate-700/70">
-            <input
-              type="search"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder={`Search in ${channel.title}...`}
-              className="w-full rounded-xl bg-white px-3 py-1.5 text-xs text-slate-800 outline-none focus:ring-1 focus:ring-[#00a884] dark:bg-[#111b21] dark:text-slate-100"
-            />
+            <div className="flex items-center gap-2">
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder={`Search text or file name in ${channel.title}...`}
+                className="flex-1 rounded-xl bg-white px-3 py-1.5 text-xs text-slate-800 outline-none focus:ring-1 focus:ring-[#00a884] dark:bg-[#111b21] dark:text-slate-100"
+              />
+              <button
+                type="button"
+                onClick={() => setGlobalSearchOpen(true)}
+                className="shrink-0 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-[#008069] hover:bg-slate-50 dark:border-slate-700 dark:bg-[#111b21] dark:text-[#00a884]"
+                title="Search across all rooms, chats & devices"
+              >
+                All Rooms
+              </button>
+            </div>
             <div className="flex flex-wrap gap-1.5">
               {filterOptions.map((opt) => (
                 <button
@@ -2252,9 +2390,11 @@ export function WorkspaceApp({
         className="hidden w-[84px] shrink-0 flex-col items-center justify-between border-r border-slate-200 bg-[#111b21] py-4 text-slate-300 dark:border-slate-800 md:flex"
       >
         <div className="flex w-full flex-col items-center gap-2 px-2">
-          <div className="mb-2 flex h-11 w-11 items-center justify-center rounded-2xl bg-[#00a884] text-sm font-extrabold text-white shadow-md">
-            97
-          </div>
+          <img
+            src="/icon-192.png?v=5"
+            alt="Ninety7 Connect"
+            className="mb-2 h-11 w-11 rounded-2xl shadow-md"
+          />
 
           {navItems
             .filter((item) => item.visible)

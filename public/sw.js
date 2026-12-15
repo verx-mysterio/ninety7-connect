@@ -1,4 +1,4 @@
-const CACHE_NAME = "ninety7-connect-v4";
+const CACHE_NAME = "ninety7-connect-v5";
 const SHARE_DB_NAME = "ninety7-share-inbox";
 const SHARE_STORE = "pending";
 
@@ -8,12 +8,12 @@ self.addEventListener("install", (event) => {
     caches.open(CACHE_NAME).then((cache) =>
       cache
         .addAll([
-          "/icon.svg",
-          "/icon-192.png",
-          "/icon-512.png",
-          "/icon-maskable-512.png",
-          "/apple-touch-icon.png",
-          "/favicon.ico",
+          "/icon.svg?v=5",
+          "/icon-192.png?v=5",
+          "/icon-512.png?v=5",
+          "/icon-maskable-512.png?v=5",
+          "/apple-touch-icon.png?v=5",
+          "/favicon.ico?v=5",
           "/manifest.webmanifest",
         ])
         .catch(() => {})
@@ -26,7 +26,7 @@ self.addEventListener("activate", (event) => {
     Promise.all([
       self.clients.claim(),
       caches.keys().then((keys) =>
-        Promise.all(keys.filter((k) => k !== CACHE_NAME && k.startsWith("ninety7-connect-")).map((k) => caches.delete(k)))
+        Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
       ),
     ])
   );
@@ -97,13 +97,11 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Fast cache-first for versioned Next static assets & icons (never cache /api/*)
+  // Immutable Next static chunks stay cache-first
   if (
     event.request.method === "GET" &&
     url.origin === self.location.origin &&
-    (url.pathname.startsWith("/_next/static/") ||
-      url.pathname.startsWith("/icon") ||
-      url.pathname === "/manifest.webmanifest")
+    url.pathname.startsWith("/_next/static/")
   ) {
     event.respondWith(
       caches.match(event.request).then(
@@ -117,6 +115,30 @@ self.addEventListener("fetch", (event) => {
             return networkRes;
           })
       )
+    );
+    return;
+  }
+
+  // Network-first for manifest and brand icons so updated logos propagate immediately
+  if (
+    event.request.method === "GET" &&
+    url.origin === self.location.origin &&
+    (url.pathname.startsWith("/icon") ||
+      url.pathname === "/manifest.webmanifest" ||
+      url.pathname === "/favicon.ico" ||
+      url.pathname === "/apple-touch-icon.png" ||
+      url.pathname === "/brand-icon.ico")
+  ) {
+    event.respondWith(
+      fetch(event.request)
+        .then((networkRes) => {
+          if (networkRes && networkRes.ok) {
+            const copy = networkRes.clone();
+            caches.open(CACHE_NAME).then((c) => c.put(event.request, copy));
+          }
+          return networkRes;
+        })
+        .catch(() => caches.match(event.request))
     );
   }
 });
@@ -134,8 +156,10 @@ self.addEventListener("push", (event) => {
   event.waitUntil(
     self.registration.showNotification(data.title, {
       body: data.body,
-      icon: "/icon-192.png",
-      badge: "/icon-192.png",
+      icon: "/icon-192.png?v=5",
+      badge: "/icon-192.png?v=5",
+      tag: data.tag || "ninety7-push",
+      renotify: true,
       data: { url: data.url || "/" },
     })
   );

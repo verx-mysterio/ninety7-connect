@@ -12,6 +12,7 @@ import {
   Image as ImageIcon,
   Link2,
   Loader2,
+  Search,
   Volume2,
   X,
 } from "lucide-react";
@@ -46,23 +47,59 @@ export function ChannelMediaDrawer({
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [hasMoreMedia, setHasMoreMedia] = useState(true);
   const [hasMoreDocs, setHasMoreDocs] = useState(true);
+  const [filterText, setFilterText] = useState("");
+  const [serverMatches, setServerMatches] = useState<ItemWithSender[]>([]);
 
   useEffect(() => {
     setExtraMedia([]);
     setExtraDocs([]);
     setHasMoreMedia(true);
     setHasMoreDocs(true);
+    setFilterText("");
+    setServerMatches([]);
   }, [scopeType, scopeId]);
+
+  useEffect(() => {
+    const clean = filterText.trim();
+    if (!open || !clean) {
+      setServerMatches([]);
+      return;
+    }
+    const timer = setTimeout(async () => {
+      try {
+        const res = await fetch(
+          `/api/items?scopeType=${scopeType}&scopeId=${encodeURIComponent(scopeId)}&q=${encodeURIComponent(clean)}&limit=100`,
+          { cache: "no-store" }
+        );
+        if (res.ok) {
+          const data = (await res.json()) as { items?: ItemWithSender[] };
+          setServerMatches(data.items || []);
+        }
+      } catch {
+        // Ignore silent filter error
+      }
+    }, 180);
+    return () => clearTimeout(timer);
+  }, [open, filterText, scopeType, scopeId]);
 
   const mergedItems = useMemo(() => {
     const map = new Map<string, ItemWithSender>();
     for (const i of initialItems) map.set(i.id, i);
     for (const i of extraMedia) map.set(i.id, i);
     for (const i of extraDocs) map.set(i.id, i);
-    return Array.from(map.values()).sort((a, b) =>
+    for (const i of serverMatches) map.set(i.id, i);
+    const needle = filterText.trim().toLowerCase();
+    const list = Array.from(map.values()).sort((a, b) =>
       b.createdAt.localeCompare(a.createdAt)
     );
-  }, [initialItems, extraMedia, extraDocs]);
+    if (!needle) return list;
+    return list.filter(
+      (i) =>
+        (i.fileName && i.fileName.toLowerCase().includes(needle)) ||
+        (i.textContent && i.textContent.toLowerCase().includes(needle)) ||
+        i.senderName.toLowerCase().includes(needle)
+    );
+  }, [initialItems, extraMedia, extraDocs, serverMatches, filterText]);
 
   const mediaItems = useMemo(
     () => mergedItems.filter((i) => i.itemType === "image" || i.itemType === "video"),
@@ -235,6 +272,19 @@ export function ChannelMediaDrawer({
           >
             Links ({linkItems.length})
           </button>
+        </div>
+
+        <div className="border-b border-slate-200 bg-slate-50/80 px-3.5 py-2 dark:border-slate-800 dark:bg-[#111b21]">
+          <div className="flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-1.5 dark:border-slate-700 dark:bg-[#202c33]">
+            <Search className="h-3.5 w-3.5 text-slate-400" />
+            <input
+              type="search"
+              value={filterText}
+              onChange={(e) => setFilterText(e.target.value)}
+              placeholder="Find file, PDF, or photo by name..."
+              className="w-full bg-transparent text-xs outline-none dark:text-white"
+            />
+          </div>
         </div>
 
         {/* Body */}

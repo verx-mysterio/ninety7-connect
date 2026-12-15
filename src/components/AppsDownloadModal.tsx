@@ -43,7 +43,7 @@ export function AppsDownloadModal({
         <div className="flex items-center justify-between border-b border-slate-100 bg-[#f0f2f5] px-6 py-4 dark:border-slate-700/70 dark:bg-[#111b21]">
           <div className="flex items-center gap-3">
             <img
-              src="/icon-192.png"
+              src="/icon-192.png?v=5"
               alt="Ninety7 Connect"
               className="h-10 w-10 rounded-2xl shadow-sm"
             />

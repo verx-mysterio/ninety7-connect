@@ -1,6 +1,6 @@
 "use client";
 
-import { AlertTriangle, CheckCircle2, Laptop, QrCode, Smartphone } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Laptop } from "lucide-react";
 import { useParams, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import type { Invite } from "@/lib/types";
@@ -107,9 +107,11 @@ export default function JoinInvitePage() {
     <div className="flex min-h-screen items-center justify-center bg-gradient-to-br from-indigo-50 via-white to-sky-50 p-4">
       <div className="w-full max-w-md rounded-3xl border border-slate-200 bg-white p-8 shadow-xl">
         <div className="mb-5 flex items-center gap-3">
-          <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-600 text-white">
-            {isDeviceLink ? <Smartphone className="h-6 w-6" /> : <QrCode className="h-6 w-6" />}
-          </div>
+          <img
+            src="/icon-192.png?v=5"
+            alt="Ninety7 Connect"
+            className="h-12 w-12 rounded-2xl shadow-sm"
+          />
           <div>
             <h1 className="text-lg font-bold text-slate-900">
               {preview.schoolName || "Ninety7 Connect"}

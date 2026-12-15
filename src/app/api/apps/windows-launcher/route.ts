@@ -33,15 +33,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "if (-not $edge) { Start-Process $url; exit 0 };" ^
   "$appDir = Join-Path $env:LOCALAPPDATA 'Ninety7Connect';" ^
   "New-Item -ItemType Directory -Force -Path $appDir | Out-Null;" ^
-  "$icoPath = Join-Path $appDir 'ninety7.ico';" ^
-  "try { Invoke-WebRequest -Uri ($url + '/brand-icon.ico') -OutFile $icoPath -UseBasicParsing -TimeoutSec 10 } catch {};" ^
+  "$icoPath = Join-Path $appDir 'ninety7-v5.ico';" ^
+  "try { Invoke-WebRequest -Uri ($url + '/brand-icon.ico?v=5') -OutFile $icoPath -UseBasicParsing -TimeoutSec 10 } catch {};" ^
   "$iconLoc = if (Test-Path $icoPath) { $icoPath + ',0' } else { $edge + ',0' };" ^
   "$ws = New-Object -ComObject WScript.Shell;" ^
   "$desktop = [Environment]::GetFolderPath('Desktop');" ^
   "$startMenu = [Environment]::GetFolderPath('Programs');" ^
   "foreach ($dir in @($desktop, $startMenu)) {" ^
   "  if (Test-Path $dir) {" ^
-  "    $lnk = $ws.CreateShortcut((Join-Path $dir 'Ninety7 Connect.lnk'));" ^
+  "    $lnkFile = Join-Path $dir 'Ninety7 Connect.lnk';" ^
+  "    if (Test-Path $lnkFile) { Remove-Item -Force $lnkFile -ErrorAction SilentlyContinue };" ^
+  "    $lnk = $ws.CreateShortcut($lnkFile);" ^
   "    $lnk.TargetPath = $edge;" ^
   "    $lnk.Arguments = ('--app=' + $url + ' --class=Ninety7Connect');" ^
   "    $lnk.WorkingDirectory = $env:USERPROFILE;" ^
@@ -50,6 +52,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "    $lnk.Save();" ^
   "  }" ^
   "}" ^
+  "try { Start-Process -FilePath 'ie4uinit.exe' -ArgumentList '-show' -WindowStyle Hidden } catch {};" ^
   "Start-Process -FilePath $edge -ArgumentList ('--app=' + $url + ' --class=Ninety7Connect');"
 
 echo.

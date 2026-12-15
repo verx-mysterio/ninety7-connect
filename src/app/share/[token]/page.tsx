@@ -54,9 +54,11 @@ export default async function PublicSharePage({
       <div className="w-full max-w-lg rounded-3xl border border-slate-200 bg-white p-6 shadow-xl dark:border-slate-800 dark:bg-[#202c33]">
         <div className="flex items-center justify-between border-b border-slate-100 pb-4 dark:border-slate-700/70">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-[#00a884] text-sm font-extrabold text-white">
-              97
-            </div>
+            <img
+              src="/icon-192.png?v=5"
+              alt="Ninety7 Connect"
+              className="h-10 w-10 rounded-2xl shadow-xs"
+            />
             <div>
               <h1 className="text-sm font-bold text-slate-900 dark:text-white">
                 {schoolName}

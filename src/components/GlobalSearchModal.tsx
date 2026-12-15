@@ -36,7 +36,9 @@ export function GlobalSearchModal({
     const timer = setTimeout(async () => {
       setSearching(true);
       try {
-        const res = await fetch(`/api/search?q=${encodeURIComponent(clean)}`);
+        const res = await fetch(`/api/search?q=${encodeURIComponent(clean)}`, {
+          cache: "no-store",
+        });
         if (res.ok) {
           const data = (await res.json()) as { items: ItemWithSender[] };
           setResults(data.items || []);
