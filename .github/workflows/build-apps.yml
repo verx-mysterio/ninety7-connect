@@ -46,14 +46,19 @@ jobs:
             --add-data "companion/ninety7_icon.ico;." `
             companion/ninety7_tray.py
 
+      - name: Stage & Verify Windows EXEs
+        run: |
+          New-Item -ItemType Directory -Force -Path windows-dist | Out-Null
+          Copy-Item -Force "apps/desktop/dist/Ninety7-Connect-Setup.exe" "windows-dist/Ninety7-Connect-Setup.exe"
+          Copy-Item -Force "apps/desktop/dist/Ninety7-Connect-Portable.exe" "windows-dist/Ninety7-Connect-Portable.exe"
+          Copy-Item -Force "dist/Ninety7-Connect-Tray.exe" "windows-dist/Ninety7-Connect-Tray.exe"
+          Get-ChildItem windows-dist/*.exe | Select-Object Name, Length
+
       - name: Upload Windows EXE Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: Ninety7-Connect-Windows
-          path: |
-            apps/desktop/dist/Ninety7-Connect-Setup.exe
-            apps/desktop/dist/Ninety7-Connect-Portable.exe
-            dist/Ninety7-Connect-Tray.exe
+          path: windows-dist/*.exe
 
   build-android-apk:
     runs-on: ubuntu-latest
@@ -113,12 +118,16 @@ jobs:
           name: Ninety7-Connect-Android
           path: release-assets
 
+      - name: Verify Downloaded Release Assets
+        run: ls -lh release-assets
+
       - name: Publish Direct Download Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'latest-apps' }}
           name: "Ninety7 Connect Native Apps (Windows .EXE & Android .APK)"
           prerelease: false
+          fail_on_unmatched_files: true
           files: |
             release-assets/Ninety7-Connect-Setup.exe
             release-assets/Ninety7-Connect-Portable.exe
