@@ -2120,7 +2120,7 @@ export function WorkspaceApp({
               <button
                 type="button"
                 onClick={() => setDevicesModalOpen(true)}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 sm:px-3"
                 title="Pair another phone, laptop, or PC"
               >
                 <QrCode className="h-3.5 w-3.5" />
@@ -2129,8 +2129,18 @@ export function WorkspaceApp({
             )}
             <button
               type="button"
+              onClick={() => setAppsModalOpen(true)}
+              className="inline-flex items-center gap-1 rounded-xl bg-[#00a884] px-2.5 py-1.5 text-[11px] font-bold text-white shadow-2xs hover:bg-[#008f6f] md:hidden"
+              title="Download Android APK & Windows App"
+              aria-label="Get APK and Apps"
+            >
+              <Smartphone className="h-3.5 w-3.5" />
+              <span>APK</span>
+            </button>
+            <button
+              type="button"
               onClick={() => setTasksModalOpen(true)}
-              className="rounded-full p-2 text-slate-600 transition hover:bg-black/5 dark:text-[#aebac1] dark:hover:bg-white/10"
+              className="hidden rounded-full p-2 text-slate-600 transition hover:bg-black/5 dark:text-[#aebac1] dark:hover:bg-white/10 sm:inline-flex"
               title="Office Tasks & Follow-Ups"
               aria-label="Open Tasks"
             >
@@ -2139,7 +2149,7 @@ export function WorkspaceApp({
             <button
               type="button"
               onClick={() => setStaffDirOpen(true)}
-              className="rounded-full p-2 text-slate-600 transition hover:bg-black/5 dark:text-[#aebac1] dark:hover:bg-white/10"
+              className="hidden rounded-full p-2 text-slate-600 transition hover:bg-black/5 dark:text-[#aebac1] dark:hover:bg-white/10 sm:inline-flex"
               title="School Staff Directory"
               aria-label="Open Staff Directory"
             >
@@ -2160,7 +2170,7 @@ export function WorkspaceApp({
                 setSelectMode((v) => !v);
                 setSelectedIds([]);
               }}
-              className={`rounded-full p-2 transition hover:bg-black/5 dark:hover:bg-white/10 ${
+              className={`hidden rounded-full p-2 transition hover:bg-black/5 dark:hover:bg-white/10 sm:inline-flex ${
                 selectMode ? "bg-[#00a884]/15 text-[#00a884]" : "text-slate-600 dark:text-[#aebac1]"
               }`}
               title={selectMode ? "Exit multi-select" : "Select multiple files to ZIP"}
@@ -2172,7 +2182,7 @@ export function WorkspaceApp({
               type="button"
               onClick={triggerRefresh}
               disabled={refreshing}
-              className="rounded-full p-2 text-slate-600 transition hover:bg-black/5 dark:text-[#aebac1] dark:hover:bg-white/10"
+              className="hidden rounded-full p-2 text-slate-600 transition hover:bg-black/5 dark:text-[#aebac1] dark:hover:bg-white/10 sm:inline-flex"
               title="Refresh chat"
               aria-label="Refresh chat"
             >
@@ -2833,6 +2843,16 @@ export function WorkspaceApp({
                 </p>
               </div>
               <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setAppsModalOpen(true)}
+                  className="inline-flex items-center gap-1 rounded-xl bg-[#00a884] px-2.5 py-1.5 text-[11px] font-bold text-white shadow-2xs hover:bg-[#008f6f] md:hidden"
+                  title="Download Android APK & Windows App"
+                  aria-label="Get Android APK"
+                >
+                  <Smartphone className="h-3.5 w-3.5" />
+                  <span>APK</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => setGlobalSearchOpen(true)}

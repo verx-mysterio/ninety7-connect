@@ -66,9 +66,9 @@ export function AppsDownloadModal({
           </button>
         </div>
 
-        <div className="flex-1 space-y-4 overflow-y-auto p-6">
+        <div className="flex flex-1 flex-col gap-4 overflow-y-auto p-6">
           {/* Proper Windows Desktop Application (.EXE) */}
-          <div className="rounded-2xl border border-indigo-200 bg-indigo-50/50 p-4 dark:border-indigo-900/50 dark:bg-[#111b21]">
+          <div className="order-2 rounded-2xl border border-indigo-200 bg-indigo-50/50 p-4 dark:border-indigo-900/50 dark:bg-[#111b21] md:order-1">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="flex items-start gap-3">
                 <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-indigo-600 text-white">
@@ -137,7 +137,7 @@ export function AppsDownloadModal({
           </div>
 
           {/* Proper Android App (.APK) */}
-          <div className="rounded-2xl border border-emerald-200 bg-emerald-50/50 p-4 dark:border-emerald-900/50 dark:bg-[#111b21]">
+          <div className="order-1 rounded-2xl border border-emerald-200 bg-emerald-50/50 p-4 dark:border-emerald-900/50 dark:bg-[#111b21] md:order-2">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="flex items-start gap-3">
                 <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-[#00a884] text-white">
@@ -191,7 +191,7 @@ export function AppsDownloadModal({
           </div>
 
           {/* iPhone / iPad */}
-          <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-700/70 dark:bg-[#111b21]">
+          <div className="order-3 rounded-2xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-700/70 dark:bg-[#111b21]">
             <h3 className="text-sm font-bold text-slate-900 dark:text-white">
               iPhone & iPad (iOS)
             </h3>
@@ -201,7 +201,7 @@ export function AppsDownloadModal({
             </p>
           </div>
 
-          <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-700/70 dark:bg-[#111b21]">
+          <div className="order-4 rounded-2xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-700/70 dark:bg-[#111b21]">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h3 className="text-sm font-bold text-slate-900 dark:text-white">

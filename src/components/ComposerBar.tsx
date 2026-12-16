@@ -14,6 +14,7 @@ import {
   Loader2,
   Lock,
   Megaphone,
+  Menu,
   Mic,
   Paperclip,
   Send,
@@ -94,9 +95,11 @@ export function ComposerBar({
   const [scheduledFor, setScheduledFor] = useState("");
   const [taskMenuOpen, setTaskMenuOpen] = useState(false);
   const [taskAssigneeId, setTaskAssigneeId] = useState("");
+  const [menuOpen, setMenuOpen] = useState(false);
   const [recordingVoice, setRecordingVoice] = useState(false);
   const [voiceSeconds, setVoiceSeconds] = useState(0);
 
+  const menuRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
@@ -111,6 +114,24 @@ export function ComposerBar({
       folderInputRef.current.setAttribute("directory", "");
     }
   }, []);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onPointerDown = (ev: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(ev.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [menuOpen]);
 
   useEffect(() => {
     if (injectedTemplateText) {
@@ -431,201 +452,326 @@ export function ComposerBar({
                 </div>
               </div>
             ) : (
-              <div className="space-y-1.5">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {canUploadFiles && (
-                    <>
-                      <input
-                        ref={fileInputRef}
-                        type="file"
-                        multiple
-                        className="hidden"
-                        onChange={async (e) => {
-                          const list = Array.from(e.target.files || []);
-                          e.target.value = "";
-                          await prepareAndUpload(list);
-                        }}
-                      />
-                      <input
-                        ref={folderInputRef}
-                        type="file"
-                        multiple
-                        className="hidden"
-                        onChange={async (e) => {
-                          const list = Array.from(e.target.files || []);
-                          e.target.value = "";
-                          await prepareAndUpload(list);
-                        }}
-                      />
-                      <button
-                        type="button"
-                        disabled={sending}
-                        onClick={() => fileInputRef.current?.click()}
-                        className="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 shadow-2xs transition hover:bg-slate-100 disabled:opacity-50 dark:bg-[#2a3942] dark:text-[#d1d7db]"
-                        title="Attach Photos, Videos, PDFs, or Files"
-                        aria-label="Attach files"
-                      >
-                        <Paperclip className="h-3.5 w-3.5 text-[#00a884]" />
-                        <span>Files</span>
-                      </button>
-                      <button
-                        type="button"
-                        disabled={sending}
-                        onClick={onOpenScanModal}
-                        className="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 shadow-2xs transition hover:bg-slate-100 disabled:opacity-50 dark:bg-[#2a3942] dark:text-[#d1d7db]"
-                        title="Scan pages to PDF"
-                        aria-label="Scan to PDF"
-                      >
-                        <Camera className="h-3.5 w-3.5 text-indigo-500 dark:text-indigo-400" />
-                        <span>Scan PDF</span>
-                      </button>
-                      <button
-                        type="button"
-                        disabled={sending}
-                        onClick={() => folderInputRef.current?.click()}
-                        className="hidden items-center gap-1 rounded-full bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 shadow-2xs transition hover:bg-slate-100 disabled:opacity-50 dark:bg-[#2a3942] dark:text-[#d1d7db] sm:inline-flex"
-                        title="Upload an entire Folder"
-                        aria-label="Upload folder"
-                      >
-                        <FolderUp className="h-3.5 w-3.5 text-amber-500" />
-                        <span>Folder</span>
-                      </button>
-                    </>
-                  )}
+              <div ref={menuRef} className="relative space-y-1.5">
+                {canUploadFiles && (
+                  <>
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      multiple
+                      className="hidden"
+                      onChange={async (e) => {
+                        const list = Array.from(e.target.files || []);
+                        e.target.value = "";
+                        await prepareAndUpload(list);
+                      }}
+                    />
+                    <input
+                      ref={folderInputRef}
+                      type="file"
+                      multiple
+                      className="hidden"
+                      onChange={async (e) => {
+                        const list = Array.from(e.target.files || []);
+                        e.target.value = "";
+                        await prepareAndUpload(list);
+                      }}
+                    />
+                  </>
+                )}
 
-                  {canSendText && (
-                    <>
+                {/* Active options pill strip (only shown if a special mode is enabled) */}
+                {(allowAck ||
+                  viewOnce ||
+                  (scheduleOpen && Boolean(scheduledFor)) ||
+                  Boolean(taskAssigneeId) ||
+                  isVaultRoom ||
+                  !compressPhotos) && (
+                  <div className="flex flex-wrap items-center gap-1.5 px-1">
+                    {isVaultRoom && (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-slate-900 px-2.5 py-0.5 text-[10.5px] font-bold text-amber-300">
+                        <Lock className="h-3 w-3" />
+                        AES-256 Vault
+                      </span>
+                    )}
+                    {viewOnce && (
                       <button
                         type="button"
-                        disabled={sending}
-                        onClick={handleQuickPasteButton}
-                        className="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 shadow-2xs transition hover:bg-slate-100 disabled:opacity-50 dark:bg-[#2a3942] dark:text-[#d1d7db]"
-                        title="Paste clipboard text or image"
-                        aria-label="Paste from clipboard"
+                        onClick={() => setViewOnce(false)}
+                        className="inline-flex items-center gap-1 rounded-full bg-rose-600 px-2.5 py-0.5 text-[10.5px] font-semibold text-white"
                       >
-                        <ClipboardPaste className="h-3.5 w-3.5 text-sky-500" />
-                        <span>Paste</span>
+                        <EyeOff className="h-3 w-3" />
+                        View Once ×
                       </button>
+                    )}
+                    {allowAck && (
                       <button
                         type="button"
-                        disabled={sending}
-                        onClick={onOpenPollModal}
-                        className="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 shadow-2xs transition hover:bg-slate-100 disabled:opacity-50 dark:bg-[#2a3942] dark:text-[#d1d7db]"
-                        title="Create Quick Staff Poll"
-                        aria-label="Create Poll"
+                        onClick={() => setAllowAck(false)}
+                        className="inline-flex items-center gap-1 rounded-full bg-emerald-600 px-2.5 py-0.5 text-[10.5px] font-semibold text-white"
                       >
-                        <BarChart3 className="h-3.5 w-3.5 text-violet-500" />
-                        <span>Poll</span>
+                        <CheckCircle2 className="h-3 w-3" />
+                        Ack ×
                       </button>
+                    )}
+                    {!compressPhotos && (
                       <button
                         type="button"
-                        onClick={() => setAllowAck((v) => !v)}
-                        className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium shadow-2xs transition ${
-                          allowAck
-                            ? "bg-emerald-600 text-white"
-                            : "bg-white text-slate-700 hover:bg-slate-100 dark:bg-[#2a3942] dark:text-[#d1d7db]"
-                        }`}
-                        title="Ask staff to click 'Confirm Read' on this message"
-                        aria-label="Require Read Confirmation"
+                        onClick={() => setCompressPhotos(true)}
+                        className="inline-flex items-center gap-1 rounded-full bg-amber-500 px-2.5 py-0.5 text-[10.5px] font-semibold text-white"
                       >
-                        <CheckCircle2 className="h-3.5 w-3.5" />
-                        <span>Ack</span>
+                        <Sparkles className="h-3 w-3" />
+                        HD ×
                       </button>
+                    )}
+                    {scheduleOpen && scheduledFor && (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-amber-500 px-2.5 py-0.5 text-[10.5px] font-semibold text-white">
+                        <CalendarClock className="h-3 w-3" />
+                        Scheduled
+                      </span>
+                    )}
+                    {taskAssigneeId && (
                       <button
                         type="button"
-                        onClick={() => setScheduleOpen((v) => !v)}
-                        className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium shadow-2xs transition ${
-                          scheduleOpen && scheduledFor
-                            ? "bg-amber-500 text-white"
-                            : "bg-white text-slate-700 hover:bg-slate-100 dark:bg-[#2a3942] dark:text-[#d1d7db]"
-                        }`}
-                        title="Schedule circular for future delivery"
-                        aria-label="Schedule message"
+                        onClick={() => setTaskAssigneeId("")}
+                        className="inline-flex items-center gap-1 rounded-full bg-emerald-600 px-2.5 py-0.5 text-[10.5px] font-semibold text-white"
                       >
-                        <CalendarClock className="h-3.5 w-3.5 text-amber-500" />
-                        <span>Schedule</span>
+                        <CheckSquare className="h-3 w-3" />
+                        Task ×
                       </button>
+                    )}
+                  </div>
+                )}
+
+                {/* Hamburger Popover Menu */}
+                {menuOpen && (
+                  <div
+                    role="menu"
+                    aria-label="Composer options"
+                    className="absolute right-0 bottom-full z-40 mb-2 w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-3 shadow-2xl dark:border-slate-700 dark:bg-[#111b21]"
+                  >
+                    <div className="mb-2 flex items-center justify-between px-1">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 dark:text-[#8696a0]">
+                        Tools &amp; Attachments
+                      </span>
                       <button
                         type="button"
-                        onClick={() => setTaskMenuOpen((v) => !v)}
-                        className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium shadow-2xs transition ${
-                          taskAssigneeId
-                            ? "bg-emerald-600 text-white"
-                            : "bg-white text-slate-700 hover:bg-slate-100 dark:bg-[#2a3942] dark:text-[#d1d7db]"
-                        }`}
-                        title="Assign this message/file as an office follow-up task"
-                        aria-label="Assign task"
+                        onClick={() => setMenuOpen(false)}
+                        className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                        aria-label="Close menu"
                       >
-                        <CheckSquare className="h-3.5 w-3.5 text-emerald-600" />
-                        <span>Task</span>
+                        <X className="h-3.5 w-3.5" />
                       </button>
-                      {onOpenTemplatesModal && (
+                    </div>
+                    <div className="grid grid-cols-3 gap-2">
+                      {canUploadFiles && (
                         <>
                           <button
                             type="button"
-                            onClick={() => onOpenTemplatesModal("templates")}
-                            className="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 shadow-2xs transition hover:bg-slate-100 dark:bg-[#2a3942] dark:text-[#d1d7db]"
-                            title="Insert Circular Notice Template"
-                            aria-label="Circular Templates"
+                            disabled={sending}
+                            onClick={() => {
+                              setMenuOpen(false);
+                              fileInputRef.current?.click();
+                            }}
+                            className="flex flex-col items-center gap-1 rounded-xl bg-slate-50 px-2 py-2.5 text-[11px] font-medium text-slate-700 transition hover:bg-slate-100 disabled:opacity-50 dark:bg-[#202c33] dark:text-[#d1d7db]"
+                            title="Attach Photos, Videos, PDFs, or Files"
+                            aria-label="Attach files"
                           >
-                            <FileText className="h-3.5 w-3.5 text-sky-600" />
-                            <span>Templates</span>
+                            <Paperclip className="h-4 w-4 text-[#00a884]" />
+                            <span>Files</span>
                           </button>
                           <button
                             type="button"
-                            onClick={() => onOpenTemplatesModal("forms")}
-                            className="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 shadow-2xs transition hover:bg-slate-100 dark:bg-[#2a3942] dark:text-[#d1d7db]"
-                            title="Send Leave Request, Gate Pass, or Repair Ticket"
-                            aria-label="Quick Action Forms"
+                            disabled={sending}
+                            onClick={() => {
+                              setMenuOpen(false);
+                              onOpenScanModal();
+                            }}
+                            className="flex flex-col items-center gap-1 rounded-xl bg-slate-50 px-2 py-2.5 text-[11px] font-medium text-slate-700 transition hover:bg-slate-100 disabled:opacity-50 dark:bg-[#202c33] dark:text-[#d1d7db]"
+                            title="Scan pages to PDF"
+                            aria-label="Scan to PDF"
                           >
-                            <ClipboardList className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
-                            <span>Forms</span>
+                            <Camera className="h-4 w-4 text-indigo-500 dark:text-indigo-400" />
+                            <span>Scan PDF</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={sending}
+                            onClick={() => {
+                              setMenuOpen(false);
+                              folderInputRef.current?.click();
+                            }}
+                            className="flex flex-col items-center gap-1 rounded-xl bg-slate-50 px-2 py-2.5 text-[11px] font-medium text-slate-700 transition hover:bg-slate-100 disabled:opacity-50 dark:bg-[#202c33] dark:text-[#d1d7db]"
+                            title="Upload an entire Folder"
+                            aria-label="Upload folder"
+                          >
+                            <FolderUp className="h-4 w-4 text-amber-500" />
+                            <span>Folder</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={sending}
+                            onClick={() => {
+                              setMenuOpen(false);
+                              startVoiceRecording();
+                            }}
+                            className="flex flex-col items-center gap-1 rounded-xl bg-slate-50 px-2 py-2.5 text-[11px] font-medium text-slate-700 transition hover:bg-slate-100 disabled:opacity-50 dark:bg-[#202c33] dark:text-[#d1d7db]"
+                            title="Record Voice Note"
+                            aria-label="Record voice note"
+                          >
+                            <Mic className="h-4 w-4 text-rose-500" />
+                            <span>Voice Mic</span>
                           </button>
                         </>
                       )}
-                      <button
-                        type="button"
-                        onClick={() => setViewOnce((v) => !v)}
-                        className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium shadow-2xs transition ${
-                          viewOnce
-                            ? "bg-rose-600 text-white"
-                            : "bg-white text-slate-700 hover:bg-slate-100 dark:bg-[#2a3942] dark:text-[#d1d7db]"
-                        }`}
-                        title="Confidential View-Once file protection + preview watermark"
-                        aria-label="Confidential View Once"
-                      >
-                        <EyeOff className="h-3.5 w-3.5" />
-                        <span>View Once</span>
-                      </button>
-                    </>
-                  )}
-                  {isVaultRoom && (
-                    <span className="inline-flex items-center gap-1 rounded-full bg-slate-900 px-2.5 py-1 text-[10.5px] font-bold text-amber-300">
-                      <Lock className="h-3 w-3" />
-                      AES-256 Vault
-                    </span>
-                  )}
 
-                  {canUploadFiles && (
-                    <button
-                      type="button"
-                      onClick={() => setCompressPhotos((v) => !v)}
-                      className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold shadow-2xs transition ${
-                        compressPhotos
-                          ? "bg-white text-[#008069] dark:bg-[#2a3942] dark:text-[#00a884]"
-                          : "bg-amber-500 text-white"
-                      }`}
-                      title={
-                        compressPhotos
-                          ? "Fast Compression ON (saves 10x free storage) — click for HD Original"
-                          : "HD Original ON (full photo size)"
-                      }
-                    >
-                      <Sparkles className="h-3 w-3" />
-                      <span>{compressPhotos ? "Fast Save" : "HD"}</span>
-                    </button>
-                  )}
-                </div>
+                      {canSendText && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={sending}
+                            onClick={() => {
+                              setMenuOpen(false);
+                              void handleQuickPasteButton();
+                            }}
+                            className="flex flex-col items-center gap-1 rounded-xl bg-slate-50 px-2 py-2.5 text-[11px] font-medium text-slate-700 transition hover:bg-slate-100 disabled:opacity-50 dark:bg-[#202c33] dark:text-[#d1d7db]"
+                            title="Paste clipboard text or image"
+                            aria-label="Paste from clipboard"
+                          >
+                            <ClipboardPaste className="h-4 w-4 text-sky-500" />
+                            <span>Paste</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={sending}
+                            onClick={() => {
+                              setMenuOpen(false);
+                              onOpenPollModal();
+                            }}
+                            className="flex flex-col items-center gap-1 rounded-xl bg-slate-50 px-2 py-2.5 text-[11px] font-medium text-slate-700 transition hover:bg-slate-100 disabled:opacity-50 dark:bg-[#202c33] dark:text-[#d1d7db]"
+                            title="Create Quick Staff Poll"
+                            aria-label="Create Poll"
+                          >
+                            <BarChart3 className="h-4 w-4 text-violet-500" />
+                            <span>Poll</span>
+                          </button>
+                          {onOpenTemplatesModal && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setMenuOpen(false);
+                                  onOpenTemplatesModal("templates");
+                                }}
+                                className="flex flex-col items-center gap-1 rounded-xl bg-slate-50 px-2 py-2.5 text-[11px] font-medium text-slate-700 transition hover:bg-slate-100 dark:bg-[#202c33] dark:text-[#d1d7db]"
+                                title="Insert Circular Notice Template"
+                                aria-label="Circular Templates"
+                              >
+                                <FileText className="h-4 w-4 text-sky-600" />
+                                <span>Templates</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setMenuOpen(false);
+                                  onOpenTemplatesModal("forms");
+                                }}
+                                className="flex flex-col items-center gap-1 rounded-xl bg-slate-50 px-2 py-2.5 text-[11px] font-medium text-slate-700 transition hover:bg-slate-100 dark:bg-[#202c33] dark:text-[#d1d7db]"
+                                title="Send Leave Request, Gate Pass, or Repair Ticket"
+                                aria-label="Quick Action Forms"
+                              >
+                                <ClipboardList className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+                                <span>Forms</span>
+                              </button>
+                            </>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setViewOnce((v) => !v)}
+                            className={`flex flex-col items-center gap-1 rounded-xl px-2 py-2.5 text-[11px] font-medium transition ${
+                              viewOnce
+                                ? "bg-rose-600 text-white"
+                                : "bg-slate-50 text-slate-700 hover:bg-slate-100 dark:bg-[#202c33] dark:text-[#d1d7db]"
+                            }`}
+                            title="Confidential View-Once file protection + preview watermark"
+                            aria-label="Confidential View Once"
+                          >
+                            <EyeOff className="h-4 w-4" />
+                            <span>View Once</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setAllowAck((v) => !v)}
+                            className={`flex flex-col items-center gap-1 rounded-xl px-2 py-2.5 text-[11px] font-medium transition ${
+                              allowAck
+                                ? "bg-emerald-600 text-white"
+                                : "bg-slate-50 text-slate-700 hover:bg-slate-100 dark:bg-[#202c33] dark:text-[#d1d7db]"
+                            }`}
+                            title="Ask staff to click 'Confirm Read' on this message"
+                            aria-label="Require Read Confirmation"
+                          >
+                            <CheckCircle2 className="h-4 w-4" />
+                            <span>Ack</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setScheduleOpen((v) => !v);
+                              setMenuOpen(false);
+                            }}
+                            className={`flex flex-col items-center gap-1 rounded-xl px-2 py-2.5 text-[11px] font-medium transition ${
+                              scheduleOpen && scheduledFor
+                                ? "bg-amber-500 text-white"
+                                : "bg-slate-50 text-slate-700 hover:bg-slate-100 dark:bg-[#202c33] dark:text-[#d1d7db]"
+                            }`}
+                            title="Schedule circular for future delivery"
+                            aria-label="Schedule message"
+                          >
+                            <CalendarClock className="h-4 w-4 text-amber-500" />
+                            <span>Schedule</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setTaskMenuOpen((v) => !v);
+                              setMenuOpen(false);
+                            }}
+                            className={`flex flex-col items-center gap-1 rounded-xl px-2 py-2.5 text-[11px] font-medium transition ${
+                              taskAssigneeId
+                                ? "bg-emerald-600 text-white"
+                                : "bg-slate-50 text-slate-700 hover:bg-slate-100 dark:bg-[#202c33] dark:text-[#d1d7db]"
+                            }`}
+                            title="Assign this message/file as an office follow-up task"
+                            aria-label="Assign task"
+                          >
+                            <CheckSquare className="h-4 w-4 text-emerald-600" />
+                            <span>Task</span>
+                          </button>
+                        </>
+                      )}
+
+                      {canUploadFiles && (
+                        <button
+                          type="button"
+                          onClick={() => setCompressPhotos((v) => !v)}
+                          className={`flex flex-col items-center gap-1 rounded-xl px-2 py-2.5 text-[11px] font-medium transition ${
+                            !compressPhotos
+                              ? "bg-amber-500 text-white"
+                              : "bg-slate-50 text-[#008069] hover:bg-slate-100 dark:bg-[#202c33] dark:text-[#00a884]"
+                          }`}
+                          title={
+                            compressPhotos
+                              ? "Fast Compression ON (saves 10x free storage) — click for HD Original"
+                              : "HD Original ON (full photo size)"
+                          }
+                        >
+                          <Sparkles className="h-4 w-4" />
+                          <span>{compressPhotos ? "Fast Save" : "HD"}</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
 
                 <div className="flex items-end gap-2">
                   {canSendText && (
@@ -648,22 +794,30 @@ export function ComposerBar({
                             handleSubmit();
                           }
                         }}
-                        placeholder={`Message ${channelTitle} (type @ to mention, Ctrl+V screenshot)...`}
+                        placeholder="Type Message ..."
                         className="max-h-28 w-full resize-none bg-transparent text-sm text-slate-900 outline-none placeholder:text-slate-400 dark:text-white"
                       />
                     </div>
                   )}
 
-                  {canUploadFiles && (
+                  {(canUploadFiles || canSendText) && (
                     <button
                       type="button"
                       disabled={sending}
-                      onClick={startVoiceRecording}
-                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white text-slate-600 shadow-2xs transition hover:bg-slate-100 disabled:opacity-50 dark:bg-[#2a3942] dark:text-[#aebac1]"
-                      title="Record Voice Note"
-                      aria-label="Record voice note"
+                      onClick={() => setMenuOpen((v) => !v)}
+                      aria-expanded={menuOpen}
+                      className={`relative flex h-10 w-10 shrink-0 items-center justify-center rounded-full shadow-2xs transition disabled:opacity-50 ${
+                        menuOpen
+                          ? "bg-[#00a884] text-white"
+                          : "bg-white text-slate-600 hover:bg-slate-100 dark:bg-[#2a3942] dark:text-[#aebac1]"
+                      }`}
+                      title="Open tools menu (Files, Scan PDF, Voice Mic, Poll, Templates, View Once)"
+                      aria-label="Open tools menu"
                     >
-                      <Mic className="h-4.5 w-4.5" />
+                      {menuOpen ? <X className="h-4.5 w-4.5" /> : <Menu className="h-4.5 w-4.5" />}
+                      {!menuOpen && (allowAck || viewOnce || Boolean(taskAssigneeId) || Boolean(scheduledFor)) && (
+                        <span className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-rose-500" />
+                      )}
                     </button>
                   )}
 

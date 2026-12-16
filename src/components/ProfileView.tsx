@@ -5,6 +5,7 @@ import {
   BellOff,
   Check,
   Copy,
+  Download,
   HardDrive,
   KeyRound,
   Laptop,
@@ -159,6 +160,44 @@ export function ProfileView({
                 Admin Console (Staff, Rooms & Roles)
               </button>
             )}
+          </div>
+        </div>
+
+        {/* Mobile APK & Windows App Quick Download Banner */}
+        <div className="rounded-2xl border border-emerald-200 bg-emerald-50/60 p-4 shadow-2xs dark:border-emerald-900/60 dark:bg-[#202c33]">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#00a884] text-white">
+                <Smartphone className="h-5 w-5" />
+              </div>
+              <div>
+                <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                  Install Ninety7 Connect App
+                </h2>
+                <p className="text-xs text-slate-600 dark:text-[#8696a0]">
+                  Download the standalone Android .APK or Windows Desktop .EXE app.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <a
+                href="https://github.com/verx-mysterio/ninety7-connect/releases/download/latest-apps/Ninety7-Connect.apk"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#00a884] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#008f6f]"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Download APK
+              </a>
+              <button
+                type="button"
+                onClick={onOpenAppsModal}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-[#111b21] dark:text-slate-200"
+              >
+                <Monitor className="h-3.5 w-3.5" />
+                All Apps
+              </button>
+            </div>
           </div>
         </div>
 
