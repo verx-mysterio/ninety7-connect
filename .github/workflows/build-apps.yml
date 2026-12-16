@@ -20,10 +20,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 20
+      - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
 
       - name: Setup Python 3.12
         uses: actions/setup-python@v5
@@ -39,7 +39,7 @@ jobs:
       - name: Build Lightweight Windows Tray Companion (.EXE)
         run: |
           python -m pip install --upgrade pip
-          pip install pyinstaller -r companion/requirements.txt
+          pip install pyinstaller -r companion/tray-deps.txt
           pyinstaller --noconfirm --onefile --windowed `
             --name "Ninety7-Connect-Tray" `
             --icon "companion/ninety7_icon.ico" `
@@ -51,7 +51,7 @@ jobs:
         with:
           name: Ninety7-Connect-Windows
           path: |
-            apps/desktop/dist/Ninety7-Connect-nsis.exe
+            apps/desktop/dist/Ninety7-Connect-Setup.exe
             apps/desktop/dist/Ninety7-Connect-Portable.exe
             dist/Ninety7-Connect-Tray.exe
 
@@ -61,10 +61,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 20
+      - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
 
       - name: Setup Java 21
         uses: actions/setup-java@v4
@@ -112,12 +112,6 @@ jobs:
         with:
           name: Ninety7-Connect-Android
           path: release-assets
-
-      - name: Rename Setup EXE Cleanly
-        run: |
-          if [ -f release-assets/Ninety7-Connect-nsis.exe ]; then
-            mv release-assets/Ninety7-Connect-nsis.exe release-assets/Ninety7-Connect-Setup.exe
-          fi
 
       - name: Publish Direct Download Release
         uses: softprops/action-gh-release@v2
